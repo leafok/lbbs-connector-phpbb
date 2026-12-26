@@ -1,0 +1,25 @@
+{
+	"name": "lbbs/connector",
+	"type": "phpbb-extension",
+	"description": "LBBS terminal connector for phpBB",
+	"homepage": "https://github.com/leafok/lbbs-connector-phpbb",
+	"version": "0.1.0",
+	"license": "GPL-2.0-only",
+	"authors": [
+		{
+			"name": "LeafOK",
+			"email": "leaflet@leafok.com",
+			"homepage": "https://github.com/leafok"
+		}
+	],
+	"require": {
+		"php": ">=7.2",
+		"phpbb/phpbb": ">=3.3.0"
+	},
+	"extra": {
+		"display-name": "LBBS Connector",
+		"soft-require": {
+			"phpbb/phpbb": ">=3.3.0,<4.0.0"
+		}
+	}
+}

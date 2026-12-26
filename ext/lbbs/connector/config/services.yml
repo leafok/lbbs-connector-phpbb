@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Ling YE <leaflet@leafok.com>
+services:
+    lbbs.connector.listener:
+        class: lbbs\connector\event\listener
+        arguments:
+            - '@dbal.conn'
+            - '%core.table_prefix%'
+        tags:
+            - { name: event.listener }
