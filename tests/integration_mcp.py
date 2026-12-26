@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Ling YE <leaflet@leafok.com>
+"""Repeatable real-phpBB MCP regression test for the LBBS connector.
+
+It drives the real phpBB web Moderator Control Panel through HTTP forms as an
+administrator, checks the resulting phpBB state and the connector change feed
+from the CLI worker, and cleans up its own fixtures afterwards.
+
+Usage:
+    python3 tests/integration_mcp.py [--phpbb-root PATH] [--worker PATH]
+                                      [--admin-id 2] [--admin-username admin]
+                                      [--forum-id 2] [--url http://localhost:8090/]
+
+Requires Python 3 with requests and beautifulsoup4, PHP CLI, and a phpBB 3.3
+installation whose config.php is already configured.
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+import requests
+from bs4 import BeautifulSoup
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+HELPER = os.path.join(HERE, 'phpbb_test_helper.php')
+
+
+class TestFailure(RuntimeError):
+    pass
+
+
+class Checks:
+    def __init__(self):
+        self.count = 0
+        self.failed = 0
+
+    def check(self, cond, msg):
+        self.count += 1
+        if not cond:
+            self.failed += 1
+            print('FAILED: ' + msg, flush=True)
+            raise TestFailure(msg)
+
+    def eq(self, actual, expected, msg):
+        self.check(actual == expected, f'{msg}: got {actual!r}, expected {expected!r}')
+
+
+class PhpBBTest:
+    def __init__(self, args):
+        self.args = args
+        self.phpbb_root = os.path.abspath(os.path.expanduser(args.phpbb_root))
+        self.worker = os.path.abspath(os.path.expanduser(args.worker))
+        self.checks = Checks()
+        self.tmpdir = tempfile.mkdtemp(prefix='lbbs_mcp_test_')
+        self.server = None
+        self.server_log = None
+        self.moved_install = None
+        self.temp_forum_id = None
+        self.baseline = None
+        self.admin_password = None
+        self.password_backup = os.path.join(self.tmpdir, 'admin_password.backup')
+        self.session = None
+        self.cursor = None
+        self.bbsd_rt = None
+        self.bbsd_proc = None
+        self.bbsd_log_path = None
+        self.bbsd_error_log_path = None
+
+    # ---------- PHP helper / worker ----------
+
+    def php_helper(self, command, *args, input_text=None):
+        proc = subprocess.run(
+            ['php', HELPER, self.phpbb_root, command, *[str(a) for a in args]],
+            input=input_text, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise TestFailure(f'helper {command} failed ({proc.returncode}): {proc.stderr.strip()}')
+        return proc.stdout.strip()
+
+    def query(self, sql):
+        out = self.php_helper('query', input_text=sql)
+        return json.loads(out) if out else []
+
+    def purge_cache(self):
+        subprocess.run(['php', 'bin/phpbbcli.php', 'cache:purge'],
+                       cwd=self.phpbb_root, capture_output=True, text=True)
+
+    def worker_call(self, req):
+        env = os.environ.copy()
+        env['LBBS_PHPBB_ROOT'] = self.phpbb_root
+        proc = subprocess.run(['php', self.worker], input=json.dumps(req),
+                              text=True, capture_output=True, env=env)
+        lines = []
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    lines.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+        end = lines[-1] if lines else {}
+        if proc.returncode != 0 or not end.get('ok'):
+            raise TestFailure(f'worker {req.get("action")} failed rc={proc.returncode} '
+                              f'end={end!r} stderr={proc.stderr.strip()[:400]}')
+        return end, lines[:-1]
+
+    def worker_cursor(self):
+        end, _ = self.worker_call({'action': 'cursor'})
+        return int(end['cursor'])
+
+    def worker_changes(self, cursor):
+        articles = []
+        changes = []
+        limit = 500
+        while True:
+            end, records = self.worker_call(
+                {'action': 'changes', 'cursor': str(cursor), 'limit': limit})
+            cursor = int(end.get('next_cursor', cursor))
+            for rec in records:
+                if rec.get('type') == 'article':
+                    articles.append(rec)
+                else:
+                    changes.append(rec)
+            if not end.get('has_more') or not records:
+                break
+        return cursor, articles, changes
+
+    def drain_changes(self):
+        self.cursor, articles, changes = self.worker_changes(self.cursor)
+        return articles, changes
+
+    # ---------- HTTP / phpBB MCP ----------
+
+    def start_server(self):
+        if self.args.url:
+            self.base = self.args.url.rstrip('/') + '/'
+            return
+
+        install = os.path.join(self.phpbb_root, 'install')
+        if os.path.isdir(install):
+            backup = os.path.join(self.phpbb_root, f'install.lbbs_test_disabled_{os.getpid()}')
+            os.rename(install, backup)
+            self.moved_install = (backup, install)
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        self.base = f'http://localhost:{port}/'
+        self.server_log = open(os.path.join(self.tmpdir, 'phpbb_http.log'), 'w')
+        self.server = subprocess.Popen(
+            ['php', '-S', f'127.0.0.1:{port}', '-t', self.phpbb_root],
+            stdout=self.server_log, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                r = requests.get(self.base + 'index.php', timeout=1)
+                if r.status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        raise TestFailure('phpBB built-in web server did not become ready')
+
+    def stop_server(self):
+        if self.server is not None:
+            try:
+                os.killpg(os.getpgid(self.server.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.server.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.server.wait(timeout=5)
+            self.server = None
+        if self.server_log is not None:
+            self.server_log.close()
+            self.server_log = None
+        if self.moved_install is not None:
+            backup, install = self.moved_install
+            if os.path.isdir(backup) and not os.path.exists(install):
+                os.rename(backup, install)
+            self.moved_install = None
+
+    @staticmethod
+    def form_fields(form):
+        data = {}
+        for tag in form.find_all(['input', 'select', 'textarea']):
+            name = tag.get('name')
+            if not name:
+                continue
+            if tag.name == 'input':
+                typ = (tag.get('type') or 'text').lower()
+                if typ in ('submit', 'button', 'image', 'reset', 'file'):
+                    continue
+                if typ in ('checkbox', 'radio'):
+                    if tag.has_attr('checked'):
+                        data[name] = tag.get('value', 'on')
+                    continue
+                data[name] = tag.get('value', '')
+            elif tag.name == 'textarea':
+                data[name] = tag.get_text()
+            else:
+                opt = tag.find('option', selected=True) or tag.find('option')
+                if opt is not None:
+                    data[name] = opt.get('value', '')
+        return data
+
+    @staticmethod
+    def find_confirm_form(html):
+        soup = BeautifulSoup(html, 'lxml')
+        for form in soup.find_all('form'):
+            if form.find('input', {'name': 'confirm_token'}) and \
+                    form.find('input', {'name': 'confirm'}) is not None:
+                return soup, form
+        return soup, None
+
+    def submit_confirm(self, html, overrides=None):
+        soup, form = self.find_confirm_form(html)
+        if form is None:
+            title = soup.title.string if soup.title else ''
+            text = ' '.join(soup.get_text(' ', strip=True).split())[-500:]
+            raise TestFailure(f'expected confirm form, got {title!r}: {text}')
+        data = self.form_fields(form)
+        btn = form.find('input', {'name': 'confirm'})
+        data['confirm'] = btn.get('value', 'Yes') if btn is not None else 'Yes'
+        if overrides:
+            data.update({k: str(v) for k, v in overrides.items()})
+        url = urllib.parse.urljoin(self.base, form.get('action'))
+        r = self.session.post(url, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'confirm POST returned HTTP {r.status_code}')
+        return r
+
+    def login(self):
+        self.session = requests.Session()
+        last_text = ''
+        for _ in range(3):
+            r = self.session.get(self.base + 'ucp.php?mode=login')
+            soup = BeautifulSoup(r.text, 'lxml')
+            form = soup.find('form', {'action': re.compile(r'ucp\.php\?mode=login')})
+            if form is None:
+                raise TestFailure('phpBB login form not found')
+            data = self.form_fields(form)
+            data.update(username=self.args.admin_username,
+                        password=self.admin_password, login='Login')
+            time.sleep(1.2)  # phpBB rejects form tokens created in the same second
+            url = urllib.parse.urljoin(self.base, form.get('action'))
+            r = self.session.post(url, data=data, allow_redirects=True)
+            last_text = r.text
+            if 'The submitted form was invalid' not in r.text:
+                break
+        soup = BeautifulSoup(last_text, 'lxml')
+        if 'Logout' not in last_text and 'mode=logout' not in last_text:
+            title = soup.title.string if soup.title else ''
+            raise TestFailure(f'phpBB admin login failed (title={title!r})')
+
+    def mcp_forum_form(self, forum_id):
+        r = self.session.get(self.base + f'mcp.php?i=main&mode=forum_view&f={forum_id}')
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = soup.find('form', {'id': 'mcp'})
+        if form is None:
+            title = soup.title.string if soup.title else ''
+            raise TestFailure(f'MCP forum_view form not found for forum {forum_id} (title={title!r})')
+        return form
+
+    def quickmod(self, forum_id, topic_ids, action, overrides=None):
+        form = self.mcp_forum_form(forum_id)
+        data = {'st': '0', 'sk': 't', 'sd': 'd', 'action': action}
+        for idx, tid in enumerate(topic_ids):
+            data[f'topic_id_list[{idx}]'] = str(tid)
+        url = urllib.parse.urljoin(self.base, form.get('action'))
+        r = self.session.post(url, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'quickmod {action} HTTP {r.status_code}')
+        if action == 'merge_topics':
+            return r
+        if self.find_confirm_form(r.text)[1] is not None:
+            r = self.submit_confirm(r.text, overrides)
+        return r
+
+    def topic_quickmod(self, forum_id, topic_id, post_ids, action, overrides=None):
+        r = self.session.get(
+            self.base + f'mcp.php?i=main&mode=topic_view&t={topic_id}&f={forum_id}')
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = soup.find('form', {'id': 'mcp'})
+        if form is None:
+            raise TestFailure(f'MCP topic_view form not found for topic {topic_id}')
+        data = {'st': '0', 'sk': 't', 'sd': 'd', 'action': action}
+        for idx, pid in enumerate(post_ids):
+            data[f'post_id_list[{idx}]'] = str(pid)
+        if overrides:
+            data.update({k: str(v) for k, v in overrides.items()})
+        url = urllib.parse.urljoin(self.base, form.get('action'))
+        r = self.session.post(url, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'topic quickmod {action} HTTP {r.status_code}')
+        if self.find_confirm_form(r.text)[1] is not None:
+            r = self.submit_confirm(r.text, overrides)
+        return r
+
+    def merge_topics(self, forum_id, source_topic_id, target_topic_id):
+        r = self.quickmod(forum_id, [source_topic_id], 'merge_topics')
+        soup = BeautifulSoup(r.text, 'lxml')
+        link = None
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if 'action=merge_topics' in href and \
+                    f'to_topic_id={target_topic_id}' in href and \
+                    str(source_topic_id) in href and f'f={forum_id}' in href:
+                link = href
+                break
+        if link is None:
+            raise TestFailure('merge_topics target link not found on selection page')
+        r = self.session.get(urllib.parse.urljoin(self.base, link))
+        if self.find_confirm_form(r.text)[1] is None:
+            raise TestFailure('merge_topics confirm form not found')
+        return self.submit_confirm(r.text)
+
+    def run_backend_test(self):
+        if self.args.skip_backend_test:
+            return
+        lbbs_root = os.path.abspath(os.path.expanduser(self.args.lbbs_root))
+        binary = os.path.join(lbbs_root, 'tests', 'test_backend_phpbb')
+        if not os.path.isfile(binary):
+            print(f'SKIP C backend test: {binary} not found', flush=True)
+            return
+        topic = self.query("SELECT topic_id FROM phpbb_topics WHERE topic_id=1")
+        if not topic:
+            print('SKIP C backend test: phpBB topic 1 not found', flush=True)
+            return
+        env = os.environ.copy()
+        env.update({
+            'LBBS_PHPBB_ROOT': self.phpbb_root,
+            'LBBS_PHPBB_WORKER': self.worker,
+            'LBBS_PHPBB_TEST_USER': self.args.admin_username,
+            'LBBS_PHPBB_TEST_PASS': self.admin_password,
+            'LBBS_PHPBB_TEST_WRITE': '1',
+            'LBBS_PHPBB_TEST_UID': str(self.args.admin_id),
+            'LBBS_PHPBB_TEST_TOPIC': '1',
+        })
+        proc = subprocess.run([binary], env=env, text=True, capture_output=True, timeout=120)
+        if proc.returncode != 0 or 'test_backend_phpbb OK' not in proc.stdout:
+            raise TestFailure('C test_backend_phpbb failed:\n' + proc.stdout[-1000:] +
+                              '\n' + proc.stderr[-1000:])
+
+    def start_bbsd(self):
+        if self.args.skip_bbsd:
+            return
+        lbbs_root = os.path.abspath(os.path.expanduser(self.args.lbbs_root))
+        bbsd = os.path.abspath(os.path.expanduser(self.args.bbsd or os.path.join(lbbs_root, 'src', 'bbsd')))
+        if not os.path.isfile(bbsd):
+            print(f'SKIP bbsd loader check: {bbsd} not found', flush=True)
+            return
+
+        rt = os.path.join(self.tmpdir, 'bbsd_rt')
+        self.bbsd_rt = rt
+        os.makedirs(rt, exist_ok=True)
+        shutil.copytree(os.path.join(lbbs_root, 'data'), os.path.join(rt, 'data'))
+        shutil.copytree(os.path.join(lbbs_root, 'conf'), os.path.join(rt, 'conf'))
+        os.makedirs(os.path.join(rt, 'var'), exist_ok=True)
+        src_var = os.path.join(lbbs_root, 'var')
+        if os.path.isdir(src_var):
+            for name in os.listdir(src_var):
+                if name in ('articles', 'bbsd.lock', 'menu_merged.conf'):
+                    continue
+                src_path = os.path.join(src_var, name)
+                dst_path = os.path.join(rt, 'var', name)
+                if os.path.isdir(src_path):
+                    shutil.copytree(src_path, dst_path)
+                else:
+                    shutil.copy2(src_path, dst_path)
+        os.makedirs(os.path.join(rt, 'log'), exist_ok=True)
+        os.makedirs(os.path.join(rt, 'bin'), exist_ok=True)
+        shutil.copy2(bbsd, os.path.join(rt, 'bin', 'bbsd'))
+
+        env = os.environ.copy()
+        env['LBBS_PHPBB_ROOT'] = self.phpbb_root
+        env['LBBS_PHPBB_WORKER'] = self.worker
+        subprocess.run(
+            ['php', os.path.join(lbbs_root, 'utils', 'phpbb', 'gen_section_menu_phpbb.php'),
+             os.path.join(rt, 'var', 'menu_merged.conf')],
+            cwd=lbbs_root, env=env, capture_output=True, text=True, check=True)
+
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        conf = f"""bbs_id LBBS-phpBB-test
+bbs_name phpBB-TEST
+bbs_server localhost
+bbs_address 127.0.0.1
+bbs_port {port}
+bbs_ssh_port 0
+bbs_ws_port 0
+bbs_editor_scroll_region 1
+bbs_max_client 100
+bbs_max_client_per_ip 20
+bbs_start_dt 2026-01-01
+bbs_sys_id 1
+db_use_tls 0
+db_host localhost
+db_username unused
+db_password unused
+db_database unused
+db_timezone +08:00
+backend phpbb
+phpbb_worker {self.worker}
+phpbb_root {self.phpbb_root}
+phpbb_batch_limit 200
+section_list_load_interval 1
+news_port 119
+innd_port 0
+innd_uid 2333
+innd_interval 60
+innd_out_mode IHAVE
+innd_timeout 8
+innd_peer_idle 60
+innd_max_article 65536
+"""
+        with open(os.path.join(rt, 'conf', 'bbsd.conf'), 'w') as f:
+            f.write(conf)
+
+        self.bbsd_log_path = os.path.join(rt, 'log', 'bbsd.log')
+        self.bbsd_error_log_path = os.path.join(rt, 'log', 'error.log')
+        out = open(os.path.join(rt, 'log', 'stdout.log'), 'w')
+        self.bbsd_proc = subprocess.Popen(
+            [os.path.join(rt, 'bin', 'bbsd'), '-f'], cwd=rt,
+            stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def read_log():
+            try:
+                with open(self.bbsd_log_path, encoding='utf-8', errors='replace') as f:
+                    return f.read()
+            except OSError:
+                return ''
+
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if self.bbsd_proc.poll() is not None:
+                raise TestFailure('bbsd exited during startup: ' + read_log()[-800:])
+            log = read_log()
+            if 'Listening at' in log and 'initial snapshot loaded' in log:
+                return
+            time.sleep(0.2)
+        raise TestFailure('bbsd did not become ready: ' + read_log()[-800:])
+
+    def stop_bbsd(self):
+        if self.bbsd_proc is not None:
+            try:
+                os.killpg(os.getpgid(self.bbsd_proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.bbsd_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.bbsd_proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.bbsd_proc.wait(timeout=5)
+            self.bbsd_proc = None
+
+    def bbsd_log(self):
+        if not self.bbsd_log_path or not os.path.exists(self.bbsd_log_path):
+            return ''
+        with open(self.bbsd_log_path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+
+    def wait_bbsd_log(self, needles, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.bbsd_proc is not None and self.bbsd_proc.poll() is not None:
+                raise TestFailure('bbsd exited early: ' + self.bbsd_log()[-800:])
+            log = self.bbsd_log()
+            if all(n in log for n in needles):
+                return log
+            time.sleep(0.2)
+        err = ''
+        if self.bbsd_error_log_path and os.path.exists(self.bbsd_error_log_path):
+            with open(self.bbsd_error_log_path, encoding='utf-8', errors='replace') as f:
+                err = f.read()
+        raise TestFailure('bbsd log missing expected markers: ' + repr(needles) +
+                          '\nlog tail:\n' + self.bbsd_log()[-2000:] +
+                          '\nerror log:\n' + err[-2000:])
+
+    def web_submit_posting(self, url, message, subject=None):
+        r = self.session.get(self.base + url)
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = None
+        for f in soup.find_all('form'):
+            if f.find('textarea', {'name': 'message'}) is not None and \
+                    f.find('input', {'name': 'subject'}) is not None:
+                form = f
+                break
+        if form is None:
+            title = soup.title.string if soup.title else ''
+            raise TestFailure(f'phpBB posting form not found at {url} (title={title!r})')
+        data = self.form_fields(form)
+        data['message'] = message
+        if subject is not None:
+            data['subject'] = subject
+        submit = form.find('input', {'type': 'submit', 'name': 'post'})
+        if submit is None:
+            submit = form.find('input', {'type': 'submit'})
+        if submit is not None and submit.get('name'):
+            data[submit['name']] = submit.get('value', 'Submit')
+        time.sleep(1.2)
+        r = self.session.post(urllib.parse.urljoin(self.base, form.get('action')), data=data,
+                              allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'posting POST {url} returned HTTP {r.status_code}')
+        return r
+
+    # ---------- fixtures / assertions ----------
+
+    def make_topic(self, subject, replies, forum_id):
+        end, _ = self.worker_call({
+            'action': 'post', 'uid': self.args.admin_id, 'forum_id': forum_id,
+            'subject': subject, 'message': subject + ' root', 'client_ip': '127.0.0.1'})
+        topic_id = int(end['topic_id'])
+        posts = [int(end['post_id'])]
+        for i in range(replies):
+            end, _ = self.worker_call({
+                'action': 'reply', 'uid': self.args.admin_id, 'topic_id': topic_id,
+                'subject': '', 'message': f'{subject} reply {i + 1}',
+                'client_ip': '127.0.0.1'})
+            posts.append(int(end['post_id']))
+        return {'id': topic_id, 'posts': posts, 'forum_id': forum_id}
+
+    def topic_row(self, topic_id):
+        rows = self.query(
+            f"SELECT topic_id, forum_id, topic_status, topic_type, topic_visibility, "
+            f"topic_first_post_id, topic_last_post_id FROM phpbb_topics WHERE topic_id={int(topic_id)}")
+        if not rows:
+            raise TestFailure(f'topic {topic_id} not found')
+        row = rows[0]
+        for key in ('topic_id', 'forum_id', 'topic_status', 'topic_type', 'topic_visibility',
+                    'topic_first_post_id', 'topic_last_post_id'):
+            row[key] = int(row[key])
+        return row
+
+    def post_row(self, post_id):
+        rows = self.query(
+            f"SELECT post_id, topic_id, forum_id, post_visibility, post_subject "
+            f"FROM phpbb_posts WHERE post_id={int(post_id)}")
+        if not rows:
+            raise TestFailure(f'post {post_id} not found')
+        row = rows[0]
+        for key in ('post_id', 'topic_id', 'forum_id', 'post_visibility'):
+            row[key] = int(row[key])
+        return row
+
+    @staticmethod
+    def has_article(articles, **conds):
+        for a in articles:
+            if all(a.get(k) == v for k, v in conds.items()):
+                return True
+        return False
+
+    def run(self):
+        self.admin_password = secrets.token_urlsafe(18)
+        self.php_helper('set_password', self.args.admin_id, self.password_backup,
+                        input_text=self.admin_password)
+
+        self.baseline = self.query(
+            "SELECT (SELECT COALESCE(MAX(post_id),0) FROM phpbb_posts) AS post_id, "
+            "(SELECT COALESCE(MAX(topic_id),0) FROM phpbb_topics) AS topic_id, "
+            "(SELECT COALESCE(MAX(forum_id),0) FROM phpbb_forums) AS forum_id, "
+            "(SELECT COALESCE(MAX(change_id),0) FROM phpbb_lbbs_change_log) AS change_id"
+        )[0]
+        self.baseline = {k: int(v) for k, v in self.baseline.items()}
+
+        self.baseline['baseline_forum_id'] = self.args.forum_id
+        forum_stats = self.query(
+            "SELECT forum_posts_approved, forum_posts_unapproved, forum_posts_softdeleted, "
+            "forum_topics_approved, forum_topics_unapproved, forum_topics_softdeleted, "
+            "forum_last_post_id, forum_last_poster_id, forum_last_post_subject, "
+            "forum_last_post_time, forum_last_poster_name, forum_last_poster_colour "
+            f"FROM phpbb_forums WHERE forum_id={self.args.forum_id}")
+        if forum_stats:
+            self.baseline['forum_stats'] = forum_stats[0]
+        self.baseline['config_values'] = {
+            r['config_name']: r['config_value'] for r in self.query(
+                "SELECT config_name, config_value FROM phpbb_config "
+                "WHERE config_name IN ('num_posts', 'num_topics')")
+        }
+        user_posts = self.query(
+            f"SELECT user_posts FROM phpbb_users WHERE user_id={self.args.admin_id}")
+        if user_posts:
+            self.baseline['user_id'] = self.args.admin_id
+            self.baseline['user_posts'] = int(user_posts[0]['user_posts'])
+
+        self.temp_forum_id = int(json.loads(
+            self.php_helper('create_forum', 'MCP Test Forum', self.args.forum_id))['forum_id'])
+        self.purge_cache()
+
+        self.start_server()
+        self.login()
+
+        # Fixtures are created through the worker (phpBB submit_post) as admin.
+        lock_topic = self.make_topic('MCP Lock Sticky', 1, self.args.forum_id)
+        move_topic = self.make_topic('MCP Move Topic', 1, self.args.forum_id)
+        split_topic = self.make_topic('MCP Split Topic', 3, self.args.forum_id)
+        merge_src = self.make_topic('MCP Merge Source', 1, self.args.forum_id)
+        merge_dst = self.make_topic('MCP Merge Destination', 1, self.args.forum_id)
+        fork_topic = self.make_topic('MCP Fork Topic', 1, self.args.forum_id)
+        delete_topic = self.make_topic('MCP Delete Restore', 1, self.args.forum_id)
+        post_topic = self.make_topic('MCP Post Delete Restore', 2, self.args.forum_id)
+        post_lock_topic = self.make_topic('MCP Post Lock', 1, self.args.forum_id)
+        split_beyond_topic = self.make_topic('MCP Split Beyond', 3, self.args.forum_id)
+        batch_topic = self.make_topic('MCP Batch Posts', 3, self.args.forum_id)
+        self.run_backend_test()
+        self.cursor = self.worker_cursor()
+        self.start_bbsd()
+
+        c = self.checks
+
+        # 0. Real web posting.php: new topic and edit through HTTP forms.
+        web_subject = 'MCP Web Post Topic'
+        web_message = 'web post body'
+        self.web_submit_posting('posting.php?mode=post&f=' + str(self.args.forum_id),
+                                web_message, web_subject)
+        web_topics = self.query(
+            f"SELECT topic_id, topic_first_post_id FROM phpbb_topics "
+            f"WHERE forum_id={self.args.forum_id} AND topic_title='{web_subject}'")
+        c.check(len(web_topics) == 1, 'posting.php creates one new topic')
+        web_topic_id = int(web_topics[0]['topic_id'])
+        web_post_id = int(web_topics[0]['topic_first_post_id'])
+        c.check('web post body' in self.query(
+            f"SELECT post_text FROM phpbb_posts WHERE post_id={web_post_id}")[0]['post_text'],
+            'posting.php stores web message')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=web_post_id, thread_id=web_topic_id,
+                                 entity='post', action='upsert'),
+                'posting.php fires submit_post change')
+
+        web_message2 = 'web post body edited'
+        self.web_submit_posting(
+            f'posting.php?mode=edit&f={self.args.forum_id}&p={web_post_id}',
+            web_message2)
+        c.check('web post body edited' in self.query(
+            f"SELECT post_text FROM phpbb_posts WHERE post_id={web_post_id}")[0]['post_text'],
+            'posting.php edit updates web message')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=web_post_id, thread_id=web_topic_id,
+                                 entity='post', action='upsert'),
+                'posting.php edit fires submit_post change')
+
+        # 1. lock / unlock through quickmod.
+        self.quickmod(self.args.forum_id, [lock_topic['id']], 'lock')
+        c.eq(self.topic_row(lock_topic['id'])['topic_status'], 1, 'lock sets topic_status=1')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=lock_topic['id'], action='lock',
+                                 entity='topic', lock=1), 'lock change expands topic with lock=1')
+
+        self.quickmod(self.args.forum_id, [lock_topic['id']], 'unlock')
+        c.eq(self.topic_row(lock_topic['id'])['topic_status'], 0, 'unlock sets topic_status=0')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=lock_topic['id'], action='unlock',
+                                 entity='topic', lock=0), 'unlock change expands topic with lock=0')
+
+        # 2. sticky / normal through quickmod.
+        self.quickmod(self.args.forum_id, [lock_topic['id']], 'make_sticky')
+        c.eq(self.topic_row(lock_topic['id'])['topic_type'], 1, 'make_sticky sets topic_type=1')
+        arts, _ = self.drain_changes()
+        root_id = lock_topic['posts'][0]
+        c.check(self.has_article(arts, article_id=root_id, entity='topic', ontop=1),
+                'sticky root has ontop=1')
+        c.check(all(a.get('ontop') == 0 for a in arts
+                    if a.get('thread_id') == lock_topic['id'] and a.get('article_id') != root_id),
+                'sticky replies have ontop=0')
+
+        self.quickmod(self.args.forum_id, [lock_topic['id']], 'make_normal')
+        c.eq(self.topic_row(lock_topic['id'])['topic_type'], 0, 'make_normal sets topic_type=0')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=root_id, entity='topic', ontop=0),
+                'normal root has ontop=0')
+
+        # 3. move topic to temporary forum.
+        self.quickmod(self.args.forum_id, [move_topic['id']], 'move',
+                      overrides={'to_forum_id': self.temp_forum_id})
+        c.eq(self.topic_row(move_topic['id'])['forum_id'], self.temp_forum_id,
+             'MCP move changes topic forum_id')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=move_topic['id'], board_id=self.temp_forum_id,
+                                 action='move', entity='topic'),
+                'move change expands topic in destination board')
+
+        # 4. split last reply of a topic into a new topic in the temporary forum.
+        moved_reply_id = split_topic['posts'][-1]
+        self.topic_quickmod(self.args.forum_id, split_topic['id'], [moved_reply_id], 'split_all',
+                            overrides={'subject': 'MCP Split Child', 'to_forum_id': self.temp_forum_id})
+        moved_post = self.post_row(moved_reply_id)
+        c.check(moved_post['topic_id'] != split_topic['id'], 'split moves selected post to a new topic')
+        c.eq(moved_post['forum_id'], self.temp_forum_id, 'split moves post to target forum')
+        new_topic = self.topic_row(moved_post['topic_id'])
+        c.eq(new_topic['topic_first_post_id'], moved_reply_id, 'split child topic root is moved post')
+        c.eq(new_topic['forum_id'], self.temp_forum_id, 'split child topic forum_id')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=split_topic['id'], action='reroot',
+                                 entity='topic'), 'split source topic emits reroot')
+        c.check(self.has_article(arts, thread_id=new_topic['topic_id'], article_id=moved_reply_id,
+                                 entity='topic'), 'split destination topic emits moved root')
+
+        # 5. merge (move) a reply into an existing topic through topic_view.
+        moved_merge_post_id = merge_src['posts'][1]
+        self.topic_quickmod(self.args.forum_id, merge_src['id'], [moved_merge_post_id],
+                            'merge_posts', overrides={'to_topic_id': merge_dst['id']})
+        c.eq(self.post_row(moved_merge_post_id)['topic_id'], merge_dst['id'],
+             'merge_posts reparents reply to target topic')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=moved_merge_post_id, thread_id=merge_dst['id'],
+                                 action='merge', entity='topic'),
+                'merge_posts event expands target with moved reply')
+
+        # 6. merge the remaining source topic into destination topic via MCP merge_topics.
+        self.merge_topics(self.args.forum_id, merge_src['id'], merge_dst['id'])
+        c.eq(self.post_row(merge_src['posts'][0])['topic_id'], merge_dst['id'],
+             'merge_topics moves source root into destination')
+        src_topics = self.query(f"SELECT topic_id FROM phpbb_topics WHERE topic_id={merge_src['id']}")
+        c.eq(len(src_topics), 0, 'merge_topics removes empty source topic')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=merge_dst['id'], entity='topic', action='merge'),
+                'merge_topics emits destination merge expansion')
+
+        # 7. fork a topic into the temporary forum via MCP fork.
+        c_before = self.topic_row(merge_dst['id'])
+        fork_posts_before = self.query(
+            f"SELECT post_id FROM phpbb_posts WHERE topic_id={c_before['topic_id']}")
+        self.quickmod(self.args.forum_id, [merge_dst['id']], 'fork',
+                      overrides={'to_forum_id': self.temp_forum_id})
+        forked = self.query(
+            f"SELECT topic_id, topic_first_post_id FROM phpbb_topics "
+            f"WHERE forum_id={self.temp_forum_id} AND topic_title='MCP Merge Destination'")
+        c.check(len(forked) >= 1, 'fork creates copied topic in destination forum')
+        fork_topic_id = int(forked[0]['topic_id'])
+        fork_posts = self.query(
+            f"SELECT post_id FROM phpbb_posts WHERE topic_id={fork_topic_id}")
+        c.eq(len(fork_posts), len(fork_posts_before), 'fork copies all posts')
+        arts, _ = self.drain_changes()
+        c.check(any(a.get('thread_id') == fork_topic_id and a.get('board_id') == self.temp_forum_id
+                    for a in arts), 'fork emits topic records in destination forum')
+
+        # 8. soft delete and restore topic through quickmod.
+        self.quickmod(self.args.forum_id, [delete_topic['id']], 'delete_topic')
+        c.eq(self.topic_row(delete_topic['id'])['topic_visibility'], 2,
+             'delete_topic soft deletes topic')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=delete_topic['id'], visible=0, entity='topic'),
+                'delete topic emits invisible articles')
+
+        self.quickmod(self.args.forum_id, [delete_topic['id']], 'restore_topic')
+        c.eq(self.topic_row(delete_topic['id'])['topic_visibility'], 1,
+             'restore_topic restores topic visibility')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=delete_topic['id'], visible=1, entity='topic'),
+                'restore topic emits visible articles')
+
+        # 9. lock_post / unlock_post on an individual reply.
+        lock_post_id = post_lock_topic['posts'][1]
+        self.topic_quickmod(self.args.forum_id, post_lock_topic['id'], [lock_post_id], 'lock_post')
+        c.eq(int(self.query(f"SELECT post_edit_locked FROM phpbb_posts WHERE post_id={lock_post_id}")[0]['post_edit_locked']),
+             1, 'lock_post sets post_edit_locked=1')
+        self.topic_quickmod(self.args.forum_id, post_lock_topic['id'], [lock_post_id], 'unlock_post')
+        c.eq(int(self.query(f"SELECT post_edit_locked FROM phpbb_posts WHERE post_id={lock_post_id}")[0]['post_edit_locked']),
+             0, 'unlock_post sets post_edit_locked=0')
+
+        # 10. split_beyond moves selected reply and all later posts into a new topic.
+        sb_posts = split_beyond_topic['posts']
+        self.topic_quickmod(self.args.forum_id, split_beyond_topic['id'], [sb_posts[2]], 'split_beyond',
+                            overrides={'subject': 'MCP Split Beyond Child',
+                                       'to_forum_id': self.temp_forum_id})
+        src_rows = self.query(
+            f"SELECT post_id FROM phpbb_posts WHERE topic_id={split_beyond_topic['id']} ORDER BY post_id")
+        c.eq([int(r['post_id']) for r in src_rows], sb_posts[:2],
+             'split_beyond leaves earlier posts in source topic')
+        moved_post = self.post_row(sb_posts[2])
+        c.check(moved_post['topic_id'] != split_beyond_topic['id'],
+                'split_beyond moves selected post to a new topic')
+        sb_new_topic = self.topic_row(moved_post['topic_id'])
+        c.eq(sb_new_topic['topic_first_post_id'], sb_posts[2], 'split_beyond child topic root')
+        c.eq(sb_new_topic['forum_id'], self.temp_forum_id, 'split_beyond child topic forum')
+        moved_rows = self.query(
+            f"SELECT post_id FROM phpbb_posts WHERE topic_id={sb_new_topic['topic_id']} ORDER BY post_id")
+        c.eq([int(r['post_id']) for r in moved_rows], sb_posts[2:],
+             'split_beyond moves the suffix of the topic')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, thread_id=split_beyond_topic['id'], action='reroot',
+                                 entity='topic'), 'split_beyond source emits reroot')
+        c.check(self.has_article(arts, article_id=sb_posts[2], thread_id=sb_new_topic['topic_id'],
+                                 entity='topic'), 'split_beyond destination emits new root')
+
+        # 11. lock_post/unlock_post and batch delete/restore of multiple replies.
+        batch_replies = batch_topic['posts'][1:3]
+        self.topic_quickmod(self.args.forum_id, batch_topic['id'], batch_replies, 'delete_post')
+        for pid in batch_replies:
+            c.eq(self.post_row(pid)['post_visibility'], 2, f'batch delete hides reply {pid}')
+        arts, _ = self.drain_changes()
+        for pid in batch_replies:
+            c.check(self.has_article(arts, article_id=pid, visible=0),
+                    f'batch delete emits invisible reply {pid}')
+        self.topic_quickmod(self.args.forum_id, batch_topic['id'], batch_replies, 'restore')
+        for pid in batch_replies:
+            c.eq(self.post_row(pid)['post_visibility'], 1, f'batch restore shows reply {pid}')
+        arts, _ = self.drain_changes()
+        for pid in batch_replies:
+            c.check(self.has_article(arts, article_id=pid, visible=1),
+                    f'batch restore emits visible reply {pid}')
+
+        # 12. Soft delete and restore a non-first reply (single post visibility).
+        reply_post_id = post_topic['posts'][1]
+        self.topic_quickmod(self.args.forum_id, post_topic['id'], [reply_post_id], 'delete_post')
+        c.eq(self.post_row(reply_post_id)['post_visibility'], 2, 'delete_post soft deletes reply')
+        c.eq(self.topic_row(post_topic['id'])['topic_first_post_id'], post_topic['posts'][0],
+             'deleting a reply keeps topic first post')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=reply_post_id, visible=0),
+                'delete_post emits invisible reply article')
+
+        self.topic_quickmod(self.args.forum_id, post_topic['id'], [reply_post_id], 'restore')
+        c.eq(self.post_row(reply_post_id)['post_visibility'], 1, 'restore post restores reply visibility')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=reply_post_id, visible=1),
+                'restore post emits visible reply article')
+
+        # 10. Soft delete and restore the first post: MCP promotes the first approved
+        # reply while deleted, then syncs topic_first_post_id back to the restored root.
+        root_post_id = post_topic['posts'][0]
+        first_reply_id = post_topic['posts'][1]
+        self.topic_quickmod(self.args.forum_id, post_topic['id'], [root_post_id], 'delete_post')
+        c.eq(self.post_row(root_post_id)['post_visibility'], 2, 'delete_post soft deletes root')
+        c.eq(self.topic_row(post_topic['id'])['topic_first_post_id'], first_reply_id,
+             'deleting root promotes the next approved post')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=root_post_id, visible=0, entity='topic'),
+                'first-post delete emits invisible old root')
+        c.check(any(a.get('thread_id') == post_topic['id'] and a.get('entity') == 'topic'
+                    and a.get('action') == 'reroot' for a in arts),
+                'first-post delete emits topic reroot')
+
+        # Let the loader consume the deleted state before restoring, otherwise
+        # its periodic poll only sees the final restored DB state.
+        if self.bbsd_proc is not None:
+            self.wait_bbsd_log([f'phpBB topic reroot: new_root={first_reply_id}'])
+
+        self.topic_quickmod(self.args.forum_id, post_topic['id'], [root_post_id], 'restore')
+        c.eq(self.post_row(root_post_id)['post_visibility'], 1, 'restore post restores root visibility')
+        c.eq(self.topic_row(post_topic['id'])['topic_first_post_id'], root_post_id,
+             'restoring older root syncs topic_first_post_id back to it')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=root_post_id, thread_id=post_topic['id'],
+                                 entity='topic', visible=1),
+                'first-post restore emits visible restored root')
+        c.check(self.has_article(arts, article_id=first_reply_id, thread_id=post_topic['id'],
+                                 parent_post_id=root_post_id, visible=1),
+                'first-post restore re-parents replies to restored root')
+
+        if self.bbsd_proc is not None:
+            log = self.wait_bbsd_log([
+                f'phpBB topic reroot: new_root={first_reply_id}',
+                f'phpBB topic merge: aid={first_reply_id} into root={root_post_id}',
+            ])
+            c.check('Loaded 2 phpBB forum section(s)' in log,
+                    'bbsd loaded both phpBB forum sections')
+            err = ''
+            if self.bbsd_error_log_path and os.path.exists(self.bbsd_error_log_path):
+                with open(self.bbsd_error_log_path, encoding='utf-8', errors='replace') as f:
+                    err = f.read()
+            c.check('[ERROR]' not in err, 'bbsd loader produced no errors')
+
+        print(f'OK: {c.count} checks passed', flush=True)
+
+    def cleanup(self):
+        errors = []
+        try:
+            if self.session is not None:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+            self.stop_bbsd()
+            self.stop_server()
+        except Exception as exc:
+            errors.append(f'stop server: {exc}')
+        try:
+            if self.password_backup and os.path.exists(self.password_backup):
+                self.php_helper('restore_password', self.args.admin_id, self.password_backup)
+        except Exception as exc:
+            errors.append(f'restore password: {exc}')
+        try:
+            if self.baseline is not None:
+                self.php_helper('cleanup', input_text=json.dumps(self.baseline))
+        except Exception as exc:
+            errors.append(f'DB cleanup: {exc}')
+        if not os.environ.get('KEEP_TMP'):
+            try:
+                shutil.rmtree(self.tmpdir, ignore_errors=True)
+            except Exception:
+                pass
+        else:
+            print('KEEP_TMP:', self.tmpdir, file=sys.stderr, flush=True)
+        if errors:
+            print('CLEANUP WARNINGS: ' + '; '.join(errors), file=sys.stderr, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Real phpBB MCP regression test for LBBS connector')
+    parser.add_argument('--phpbb-root', default=os.environ.get(
+        'LBBS_PHPBB_ROOT', os.path.abspath(os.path.join(REPO, '..', 'phpBB3'))))
+    parser.add_argument('--worker', default=os.path.join(REPO, 'bin', 'lbbs-worker.php'))
+    parser.add_argument('--admin-id', type=int, default=2)
+    parser.add_argument('--admin-username', default='admin')
+    parser.add_argument('--forum-id', type=int, default=2)
+    parser.add_argument('--url', default=None, help='Use an already running phpBB web URL')
+    parser.add_argument('--lbbs-root', default=os.environ.get(
+        'LBBS_ROOT', os.path.abspath(os.path.join(REPO, '..', 'lbbs'))))
+    parser.add_argument('--bbsd', default=None, help='bbsd binary (default <lbbs-root>/src/bbsd)')
+    parser.add_argument('--skip-bbsd', action='store_true', help='Skip the LBBS loader runtime checks')
+    parser.add_argument('--skip-backend-test', action='store_true',
+                        help='Skip the C test_backend_phpbb integration binary')
+    args = parser.parse_args()
+
+    test = PhpBBTest(args)
+    try:
+        test.run()
+        return 0
+    except TestFailure as exc:
+        print(f'FAILED: {exc}', file=sys.stderr, flush=True)
+        return 1
+    except Exception as exc:
+        print(f'ERROR: {exc}', file=sys.stderr, flush=True)
+        return 2
+    finally:
+        test.cleanup()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
