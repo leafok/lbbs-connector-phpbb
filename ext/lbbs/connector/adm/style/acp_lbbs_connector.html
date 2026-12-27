@@ -1,0 +1,40 @@
+{% INCLUDE 'overall_header.html' %}
+
+<a id="maincontent"></a>
+
+<h1>{{ lang('ACP_LBBS_MENU') }}</h1>
+
+<p>{{ lang('ACP_LBBS_MENU_EXPLAIN') }}</p>
+
+{% if S_ERROR %}
+<div class="errorbox">
+	<h3>{{ lang('WARNING') }}</h3>
+	<p>{{ ERROR_MSG }}</p>
+</div>
+{% endif %}
+
+<form id="acp_lbbs_menu" method="post" action="{{ U_ACTION }}">
+
+	<fieldset>
+		<legend>{{ lang('ACP_LBBS_MENU_SETTINGS') }}</legend>
+		<dl>
+			<dt><label for="lbbs_menu_generator">{{ lang('ACP_LBBS_MENU_GENERATOR') ~ lang('COLON') }}</label><br><span>{{ lang('ACP_LBBS_MENU_GENERATOR_EXPLAIN') }}</span></dt>
+			<dd><input class="text medium" type="text" id="lbbs_menu_generator" name="lbbs_menu_generator" value="{{ LBBS_MENU_GENERATOR }}" size="80"></dd>
+		</dl>
+		<dl>
+			<dt><label for="lbbs_menu_worker">{{ lang('ACP_LBBS_MENU_WORKER') ~ lang('COLON') }}</label><br><span>{{ lang('ACP_LBBS_MENU_WORKER_EXPLAIN') }}</span></dt>
+			<dd><input class="text medium" type="text" id="lbbs_menu_worker" name="lbbs_menu_worker" value="{{ LBBS_MENU_WORKER }}" size="80"></dd>
+		</dl>
+		<dl>
+			<dt><label for="lbbs_menu_php">{{ lang('ACP_LBBS_MENU_PHP') ~ lang('COLON') }}</label><br><span>{{ lang('ACP_LBBS_MENU_PHP_EXPLAIN') }}</span></dt>
+			<dd><input class="text medium" type="text" id="lbbs_menu_php" name="lbbs_menu_php" value="{{ LBBS_MENU_PHP }}" size="40"></dd>
+		</dl>
+	</fieldset>
+
+	<fieldset class="submit-buttons">
+		<input class="button1" type="submit" id="submit" name="submit" value="{{ lang('ACP_LBBS_MENU_REBUILD') }}">
+		{{ S_FORM_TOKEN }}
+	</fieldset>
+</form>
+
+{% INCLUDE 'overall_footer.html' %}
