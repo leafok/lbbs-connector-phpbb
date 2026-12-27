@@ -165,8 +165,7 @@ to skip the loader runtime part or `--lbbs-root`/`--bbsd` to point at a build.
 ## License
 
 - This repository, including `ext/` and `bin/lbbs-worker.php`, is licensed
-  under **GPL-2.0-only** (root `LICENSE`; the extension also carries its own
-  copy in `ext/lbbs/connector/LICENSE`). The worker and extension run inside
+  under **GPL-2.0-only** (root `LICENSE`). The worker and extension run inside
   or rely on phpBB's GPL-2.0-only code.
 - LBBS itself is GPL-3.0-or-later. Keep the process/API boundary; do not copy
   GPLv3 LBBS code into the phpBB extension.
