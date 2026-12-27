@@ -172,6 +172,7 @@ elseif ($command === 'cleanup')
 
 	$pdo->beginTransaction();
 	$pdo->exec("DELETE FROM {$prefix}attachments WHERE " . implode(' OR ', $attach_where));
+	$pdo->exec("DELETE FROM {$prefix}topics_watch WHERE topic_id > $topic_id");
 	$pdo->exec("DELETE FROM {$prefix}posts WHERE post_id > $post_id");
 	$pdo->exec("DELETE FROM {$prefix}topics WHERE topic_id > $topic_id");
 	$pdo->exec("DELETE FROM {$prefix}acl_groups WHERE forum_id > $forum_id");

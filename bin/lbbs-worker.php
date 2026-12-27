@@ -396,6 +396,68 @@ function lbbs_fetch_post($post_id)
 	return $row ?: null;
 }
 
+function lbbs_is_topic_watched($uid, $topic_id)
+{
+	global $db;
+
+	$uid = (int) $uid;
+	$topic_id = (int) $topic_id;
+	if ($uid <= 0 || $uid === ANONYMOUS || $topic_id <= 0)
+	{
+		return 0;
+	}
+	$sql = 'SELECT topic_id FROM ' . TOPICS_WATCH_TABLE . '
+		WHERE topic_id = ' . $topic_id . '
+			AND user_id = ' . $uid;
+	$result = $db->sql_query_limit($sql, 1);
+	$row = $db->sql_fetchrow($result);
+	$db->sql_freeresult($result);
+
+	return $row ? 1 : 0;
+}
+
+function lbbs_set_topic_watch($uid, $topic_id, $watch)
+{
+	global $db;
+
+	$uid = (int) $uid;
+	$topic_id = (int) $topic_id;
+	if ($uid <= 0 || $uid === ANONYMOUS || $topic_id <= 0)
+	{
+		return;
+	}
+	$sql = 'SELECT notify_status FROM ' . TOPICS_WATCH_TABLE . '
+		WHERE topic_id = ' . $topic_id . '
+			AND user_id = ' . $uid;
+	$result = $db->sql_query_limit($sql, 1);
+	$row = $db->sql_fetchrow($result);
+	$db->sql_freeresult($result);
+
+	if ($watch)
+	{
+		if (!$row)
+		{
+			$sql = 'INSERT INTO ' . TOPICS_WATCH_TABLE . ' (user_id, topic_id, notify_status)
+				VALUES (' . $uid . ', ' . $topic_id . ', ' . NOTIFY_YES . ')';
+			$db->sql_query($sql);
+		}
+		else if ((int) $row['notify_status'] !== NOTIFY_YES)
+		{
+			$sql = 'UPDATE ' . TOPICS_WATCH_TABLE . ' SET notify_status = ' . NOTIFY_YES . '
+				WHERE topic_id = ' . $topic_id . '
+					AND user_id = ' . $uid;
+			$db->sql_query($sql);
+		}
+	}
+	else if ($row)
+	{
+		$sql = 'DELETE FROM ' . TOPICS_WATCH_TABLE . '
+			WHERE topic_id = ' . $topic_id . '
+				AND user_id = ' . $uid;
+		$db->sql_query($sql);
+	}
+}
+
 function lbbs_submit_posting($req, $mode)
 {
 	global $db, $auth, $config;
@@ -407,6 +469,8 @@ function lbbs_submit_posting($req, $mode)
 	}
 	$uid = (int) ($req['uid'] ?? 0);
 	$message = (string) ($req['message'] ?? '');
+	$sign_id = (int) ($req['sign_id'] ?? 0);
+	$reply_note = !empty($req['reply_note']) ? 1 : 0;
 	if ($uid <= 0 || trim($message) === '')
 	{
 		lbbs_fail('invalid_request', 'uid and message are required');
@@ -528,6 +592,13 @@ function lbbs_submit_posting($req, $mode)
 		$img_status, $flash_status, $quote_status, $url_status);
 	$message_md5 = md5($message_parser->message);
 
+	$enable_sig = ($sign_id > 0) && (bool) $config['allow_sig']
+		&& $auth->acl_get('f_sigs', $forum_id) && $auth->acl_get('u_sig');
+	$notify_allowed = (bool) $config['allow_topic_notify'];
+	$watch_topic_id = ($mode === 'reply') ? (int) $topic['topic_id'] : 0;
+	$notify_set = $notify_allowed ? lbbs_is_topic_watched($uid, $watch_topic_id) : 0;
+	$notify = ($notify_allowed && $reply_note) ? 1 : 0;
+
 	$data = array(
 		'topic_title'       => ($mode === 'reply') ? (string) $topic['topic_title'] : $subject,
 		'topic_first_post_id' => ($mode === 'reply') ? (int) $topic['topic_first_post_id'] : 0,
@@ -539,7 +610,7 @@ function lbbs_submit_posting($req, $mode)
 		'forum_id'          => $forum_id,
 		'icon_id'           => 0,
 		'poster_id'         => $uid,
-		'enable_sig'        => false,
+		'enable_sig'        => $enable_sig,
 		'enable_bbcode'     => (bool) $bbcode_status,
 		'enable_smilies'    => (bool) $smilies_status,
 		'enable_urls'       => (bool) $url_status,
@@ -550,8 +621,8 @@ function lbbs_submit_posting($req, $mode)
 		'post_edit_user'    => 0,
 		'forum_parents'     => '',
 		'forum_name'        => (string) $forum['forum_name'],
-		'notify'            => 0,
-		'notify_set'        => 0,
+		'notify'            => $notify,
+		'notify_set'        => $notify_set,
 		'poster_ip'         => $client_ip,
 		'post_edit_locked'  => 0,
 		'bbcode_bitfield'   => (string) $message_parser->bbcode_bitfield,
@@ -568,6 +639,11 @@ function lbbs_submit_posting($req, $mode)
 	$url = submit_post($mode, $subject, '', POST_NORMAL, $poll, $data, true, true);
 
 	$new_post_id = (int) ($data['post_id'] ?? 0);
+	if ($notify_allowed)
+	{
+		$watch_topic_id = (int) ($data['topic_id'] ?? (($mode === 'reply') ? (int) $topic['topic_id'] : 0));
+		lbbs_set_topic_watch($uid, $watch_topic_id, $notify);
+	}
 	$new_row = ($new_post_id > 0) ? lbbs_fetch_post($new_post_id) : null;
 	$revision = $new_row ? lbbs_revision($new_row) : '';
 
@@ -595,6 +671,7 @@ function lbbs_edit_post($req)
 	$uid = (int) ($req['uid'] ?? 0);
 	$post_id = (int) ($req['post_id'] ?? 0);
 	$message = (string) ($req['message'] ?? '');
+	$reply_note = !empty($req['reply_note']) ? 1 : 0;
 	if ($uid <= 0 || $post_id <= 0 || trim($message) === '')
 	{
 		lbbs_fail('invalid_request', 'uid, post_id and message are required');
@@ -689,6 +766,10 @@ function lbbs_edit_post($req)
 	$message_md5 = md5($message_parser->message);
 
 	$is_first_post = ($post_id === (int) $topic['topic_first_post_id']);
+	$notify_allowed = (bool) $config['allow_topic_notify'];
+	$watch_uid = (int) $post['poster_id'];
+	$notify_set = $notify_allowed ? lbbs_is_topic_watched($watch_uid, $topic_id) : 0;
+	$notify = ($notify_allowed && $reply_note) ? 1 : 0;
 	$data = array(
 		'topic_title'          => $is_first_post ? $subject : (string) $topic['topic_title'],
 		'topic_first_post_id'  => (int) $topic['topic_first_post_id'],
@@ -711,8 +792,8 @@ function lbbs_edit_post($req)
 		'post_edit_user'       => $uid,
 		'forum_parents'        => (string) ($forum['forum_parents'] ?? ''),
 		'forum_name'           => (string) $forum['forum_name'],
-		'notify'               => 0,
-		'notify_set'           => 0,
+		'notify'               => $notify,
+		'notify_set'           => $notify_set,
 		'poster_ip'            => (string) $post['poster_ip'],
 		'post_edit_locked'     => (int) $post['post_edit_locked'],
 		'bbcode_bitfield'      => (string) $message_parser->bbcode_bitfield,
@@ -731,6 +812,10 @@ function lbbs_edit_post($req)
 	$poll = array();
 	$topic_type = (int) $topic['topic_type'];
 	$url = submit_post('edit', $subject, '', $topic_type, $poll, $data, true, true);
+	if ($notify_allowed)
+	{
+		lbbs_set_topic_watch($watch_uid, $topic_id, $notify);
+	}
 
 	$new_row = lbbs_fetch_post($post_id);
 	lbbs_emit(array(
@@ -1414,6 +1499,7 @@ while (($raw = fgets(STDIN)) !== false)
 				'poster_id' => (int) $post['poster_id'],
 				'subject' => (string) (($post['post_subject'] !== '' && $post['post_subject'] !== null) ? $post['post_subject'] : $post['topic_title']),
 				'message' => (string) $post['post_text'],
+				'reply_note' => lbbs_is_topic_watched((int) $post['poster_id'], (int) $post['topic_id']),
 				'revision'=> lbbs_revision($post),
 				'bbcode_uid' => (string) $post['bbcode_uid'],
 			));

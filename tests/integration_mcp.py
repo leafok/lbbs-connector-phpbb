@@ -335,7 +335,7 @@ class PhpBBTest:
             raise TestFailure('merge_topics confirm form not found')
         return self.submit_confirm(r.text)
 
-    def run_backend_test(self):
+    def run_backend_test(self, topic_id):
         if self.args.skip_backend_test:
             return
         lbbs_root = os.path.abspath(os.path.expanduser(self.args.lbbs_root))
@@ -343,9 +343,8 @@ class PhpBBTest:
         if not os.path.isfile(binary):
             print(f'SKIP C backend test: {binary} not found', flush=True)
             return
-        topic = self.query("SELECT topic_id FROM phpbb_topics WHERE topic_id=1")
-        if not topic:
-            print('SKIP C backend test: phpBB topic 1 not found', flush=True)
+        if not topic_id:
+            print('SKIP C backend test: no topic available', flush=True)
             return
         env = os.environ.copy()
         env.update({
@@ -355,7 +354,7 @@ class PhpBBTest:
             'LBBS_PHPBB_TEST_PASS': self.admin_password,
             'LBBS_PHPBB_TEST_WRITE': '1',
             'LBBS_PHPBB_TEST_UID': str(self.args.admin_id),
-            'LBBS_PHPBB_TEST_TOPIC': '1',
+            'LBBS_PHPBB_TEST_TOPIC': str(topic_id),
         })
         proc = subprocess.run([binary], env=env, text=True, capture_output=True, timeout=120)
         if proc.returncode != 0 or 'test_backend_phpbb OK' not in proc.stdout:
@@ -667,6 +666,74 @@ innd_max_article 65536
             row[key] = int(row[key])
         return row
 
+    def post_enable_sig(self, post_id):
+        rows = self.query(
+            f"SELECT enable_sig FROM phpbb_posts WHERE post_id={int(post_id)}")
+        if not rows:
+            raise TestFailure(f'post {post_id} not found')
+        return int(rows[0]['enable_sig'])
+
+    def topic_watch_count(self, topic_id, user_id):
+        rows = self.query(
+            f"SELECT COUNT(*) AS c FROM phpbb_topics_watch "
+            f"WHERE topic_id={int(topic_id)} AND user_id={int(user_id)}")
+        return int(rows[0]['c'])
+
+    def test_signature_notify_mapping(self, forum_id):
+        c = self.checks
+        end, _ = self.worker_call({
+            'action': 'post', 'uid': self.args.admin_id, 'forum_id': forum_id,
+            'subject': 'MCP Signature Notify', 'message': 'sig notify root',
+            'client_ip': '127.0.0.1', 'sign_id': 2, 'reply_note': 1})
+        topic_id = int(end['topic_id'])
+        root_id = int(end['post_id'])
+        c.eq(self.post_enable_sig(root_id), 1, 'sign_id>0 maps to enable_sig=1')
+        c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 1,
+             'new topic reply_note=1 creates topics_watch row')
+        end, _ = self.worker_call({'action': 'fetch', 'post_id': root_id})
+        c.eq(int(end.get('reply_note', -1)), 1, 'fetch reports watched root reply_note=1')
+
+        end, _ = self.worker_call({
+            'action': 'reply', 'uid': self.args.admin_id, 'topic_id': topic_id,
+            'subject': '', 'message': 'sig notify reply 1',
+            'client_ip': '127.0.0.1', 'sign_id': 0, 'reply_note': 0})
+        reply_id = int(end['post_id'])
+        c.eq(self.post_enable_sig(reply_id), 0, 'sign_id=0 maps to enable_sig=0')
+        c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 0,
+             'reply with reply_note=0 removes topics_watch row')
+        end, _ = self.worker_call({'action': 'fetch', 'post_id': root_id})
+        c.eq(int(end.get('reply_note', -1)), 0, 'fetch reports unwatched root reply_note=0')
+
+        end, _ = self.worker_call({
+            'action': 'edit', 'uid': self.args.admin_id, 'post_id': root_id,
+            'subject': 'MCP Signature Notify', 'message': 'sig notify root edited',
+            'client_ip': '127.0.0.1', 'reply_note': 1})
+        c.eq(self.post_enable_sig(root_id), 1, 'edit preserves existing enable_sig')
+        c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 1,
+             'edit with reply_note=1 restores topics_watch row')
+        end, _ = self.worker_call({'action': 'fetch', 'post_id': root_id})
+        c.eq(int(end.get('reply_note', -1)), 1, 'fetch reports reply_note=1 after edit')
+
+        end, _ = self.worker_call({
+            'action': 'edit', 'uid': self.args.admin_id, 'post_id': root_id,
+            'subject': 'MCP Signature Notify', 'message': 'sig notify root edited again',
+            'client_ip': '127.0.0.1', 'reply_note': 0})
+        c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 0,
+             'edit with reply_note=0 removes topics_watch row')
+        end, _ = self.worker_call({'action': 'fetch', 'post_id': root_id})
+        c.eq(int(end.get('reply_note', -1)), 0, 'fetch reports reply_note=0 after edit')
+
+        end, _ = self.worker_call({
+            'action': 'reply', 'uid': self.args.admin_id, 'topic_id': topic_id,
+            'subject': '', 'message': 'sig notify reply 2',
+            'client_ip': '127.0.0.1', 'sign_id': 1, 'reply_note': 1})
+        reply2_id = int(end['post_id'])
+        c.eq(self.post_enable_sig(reply2_id), 1, 'reply sign_id>0 maps to enable_sig=1')
+        c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 1,
+             'reply with reply_note=1 creates topics_watch row')
+        end, _ = self.worker_call({'action': 'fetch', 'post_id': reply2_id})
+        c.eq(int(end.get('reply_note', -1)), 1, 'fetch reports watched reply reply_note=1')
+
     def test_attachment_flow(self, forum_id):
         c = self.checks
         subject = 'MCP Web Attachment Topic'
@@ -804,11 +871,14 @@ innd_max_article 65536
         post_lock_topic = self.make_topic('MCP Post Lock', 1, self.args.forum_id)
         split_beyond_topic = self.make_topic('MCP Split Beyond', 3, self.args.forum_id)
         batch_topic = self.make_topic('MCP Batch Posts', 3, self.args.forum_id)
-        self.run_backend_test()
+        backend_topic = self.make_topic('MCP Backend Client', 0, self.args.forum_id)
+        self.test_signature_notify_mapping(self.args.forum_id)
+        c = self.checks
+        c.eq(self.post_enable_sig(backend_topic['posts'][0]), 0,
+             'omitted sign_id maps to enable_sig=0')
+        self.run_backend_test(backend_topic['id'])
         self.cursor = self.worker_cursor()
         self.start_bbsd()
-
-        c = self.checks
 
         # 0. Real web posting.php: new topic and edit through HTTP forms.
         web_subject = 'MCP Web Post Topic'

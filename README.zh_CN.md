@@ -64,10 +64,10 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 {"action":"boards","uid":84,"client_ip":"203.0.113.7"}
 {"action":"snapshot","cursor":"0","limit":200}
 {"action":"changes","cursor":"0","limit":200}
-{"action":"reply","uid":84,"topic_id":1,"subject":"","message":"Hi","client_ip":"198.51.100.9"}
-{"action":"post","uid":84,"forum_id":2,"subject":"New topic","message":"Body","client_ip":"198.51.100.9"}
+{"action":"reply","uid":84,"topic_id":1,"subject":"","message":"Hi","sign_id":1,"reply_note":1,"client_ip":"198.51.100.9"}
+{"action":"post","uid":84,"forum_id":2,"subject":"New topic","message":"Body","sign_id":0,"reply_note":1,"client_ip":"198.51.100.9"}
 {"action":"fetch","post_id":4}
-{"action":"edit","uid":84,"post_id":4,"subject":"","message":"Edited","client_ip":"198.51.100.9"}
+{"action":"edit","uid":84,"post_id":4,"subject":"","message":"Edited","reply_note":0,"client_ip":"198.51.100.9"}
 {"action":"delete","uid":84,"post_id":4,"reason":"","client_ip":"198.51.100.9"}
 ```
 
@@ -93,7 +93,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 | `changes` | 变更日志行，游标 = 最后一个 `change_id`；帖子行附带当前文章数据；主题行会展开为其帖子 |
 | `reply` | 以 `uid` 身份通过 `submit_post()` 创建回复 |
 | `post` | 以 `uid` 身份通过 `submit_post()` 创建新主题 |
-| `fetch` | 返回帖子当前的主题、原始 `message` 和用于编辑的 revision |
+| `fetch` | 返回帖子当前的主题、原始 `message`、用于编辑的 revision 以及作者当前的回复通知状态 `reply_note` |
 | `edit` | 以 `uid` 身份通过 `submit_post('edit')` 编辑帖子，遵循 phpBB 的编辑权限/锁定状态 |
 | `delete` | 以 `uid` 身份通过 `delete_post()` 软删除帖子/主题，遵循 phpBB 的删除权限 |
 
@@ -103,7 +103,14 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
   `$user->ip`，因此 `poster_ip`、日志、登录尝试和 IP 封禁看到的是终端客户端地址，
   而不是 `127.0.0.1`。
 - `content` 是 phpBB 存储的帖子文本（包含 `s9e`/BBCode 标记）；
-  BBCode/LML 转换属于 LBBS 后端适配器。
+  BBCode/LML 转换属于 LBBS 后端适配器。加载内容时不读取也不追加 phpBB 签名。
+- `sign_id`：`0` 映射为 `enable_sig=false`；`sign_id>0` 映射为
+  `enable_sig=true`，并受 phpBB 的 `allow_sig`、`f_sigs`、`u_sig` 检查约束。
+  `edit` 保留已存储的 `enable_sig` 值。
+- `reply_note`：`1`/`0` 设置帖子作者该主题的 `topics_watch` 状态
+  （`NOTIFY_YES`/无记录）。`reply` 和 `post` 更新发帖用户；`edit` 更新帖子作者。
+  在 `reply`/`post`/`edit` 请求中也会传给 phpBB 的 `notify`/`notify_set` 字段。
+  `fetch` 以 `reply_note`（0/1）返回帖子作者当前的关注状态。
 - `snapshot` 和 `changes` 的文章记录包含 `attachment_count`，以及
   `n = 1..attachment_count` 对应的 `attach_<n>_id`、`attach_<n>_filename`
   和 `attach_<n>_size`。仅包含帖子附件（`in_message=0`、`is_orphan=0`），

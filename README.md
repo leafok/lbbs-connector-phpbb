@@ -88,10 +88,10 @@ Request (stdin): one JSON object per line, e.g.
 {"action":"boards","uid":84,"client_ip":"203.0.113.7"}
 {"action":"snapshot","cursor":"0","limit":200}
 {"action":"changes","cursor":"0","limit":200}
-{"action":"reply","uid":84,"topic_id":1,"subject":"","message":"Hi","client_ip":"198.51.100.9"}
-{"action":"post","uid":84,"forum_id":2,"subject":"New topic","message":"Body","client_ip":"198.51.100.9"}
+{"action":"reply","uid":84,"topic_id":1,"subject":"","message":"Hi","sign_id":1,"reply_note":1,"client_ip":"198.51.100.9"}
+{"action":"post","uid":84,"forum_id":2,"subject":"New topic","message":"Body","sign_id":0,"reply_note":1,"client_ip":"198.51.100.9"}
 {"action":"fetch","post_id":4}
-{"action":"edit","uid":84,"post_id":4,"subject":"","message":"Edited","client_ip":"198.51.100.9"}
+{"action":"edit","uid":84,"post_id":4,"subject":"","message":"Edited","reply_note":0,"client_ip":"198.51.100.9"}
 {"action":"delete","uid":84,"post_id":4,"reason":"","client_ip":"198.51.100.9"}
 ```
 
@@ -119,7 +119,7 @@ Actions:
 | `changes` | change-log rows with cursor = last `change_id`; post rows include current article data; topic rows expand to their posts |
 | `reply` | create a reply through `submit_post()` as `uid` |
 | `post` | create a new topic through `submit_post()` as `uid` |
-| `fetch` | return a post's current subject, raw `message` and revision for editing |
+| `fetch` | return a post's current subject, raw `message`, revision and author `reply_note` watch state for editing |
 | `edit` | edit a post through `submit_post('edit')` as `uid`, honoring phpBB edit permissions/locks |
 | `delete` | soft-delete a post/topic through `delete_post()` as `uid`, honoring phpBB delete permissions |
 
@@ -129,7 +129,16 @@ Notes:
   `$user->ip` before the call, so `poster_ip`, logs, login attempts and IP bans
   see the terminal client address, not `127.0.0.1`.
 - `content` is phpBB's stored post text (`s9e`/BBCode markers included);
-  BBCode/LML conversion belongs to the LBBS backend adapter.
+  BBCode/LML conversion belongs to the LBBS backend adapter. Existing phpBB
+  signatures are not appended when loading content.
+- `sign_id`: `0` maps to `enable_sig=false`; any `sign_id>0` maps to
+  `enable_sig=true`, gated by phpBB's `allow_sig`, `f_sigs` and `u_sig` checks.
+  `edit` preserves the stored `enable_sig` value.
+- `reply_note`: `1`/`0` sets the post author's `topics_watch` state for the
+  topic (`NOTIFY_YES`/no row). `reply` and `post` update the posting user;
+  `edit` updates the post author. In the `reply`/`post`/`edit` requests it is
+  also passed through phpBB's `notify`/`notify_set` fields. `fetch` returns the
+  post author's current watch state as `reply_note` (0/1).
 - `snapshot` and `changes` article records include `attachment_count` and, for
   `n = 1..attachment_count`, `attach_<n>_id`, `attach_<n>_filename` and
   `attach_<n>_size`. Only post attachments (`in_message=0`, `is_orphan=0`) are
