@@ -1179,6 +1179,78 @@ function lbbs_online_list($req)
 	));
 }
 
+function lbbs_birthday_timestamp($value)
+{
+	$value = trim((string) $value);
+	if ($value === '')
+	{
+		return 0;
+	}
+	$parts = explode('-', $value);
+	if (count($parts) < 3)
+	{
+		return 0;
+	}
+	$day = (int) trim($parts[0]);
+	$month = (int) trim($parts[1]);
+	$year = (int) trim($parts[2]);
+	if ($year === 0)
+	{
+		if (!checkdate($month, $day, 2000))
+		{
+			return 0;
+		}
+	}
+	else if ($year < 1 || !checkdate($month, $day, $year))
+	{
+		return 0;
+	}
+	$timestamp = gmmktime(0, 0, 0, $month, $day, $year);
+	return ($timestamp === false) ? 0 : (int) $timestamp;
+}
+
+function lbbs_user_list($req)
+{
+	global $db;
+
+	$sql = 'SELECT user_id, username, user_regdate, user_lastvisit, user_posts, user_birthday '
+		. 'FROM ' . USERS_TABLE
+		. ' WHERE user_type IN (' . USER_NORMAL . ', ' . USER_FOUNDER . ')'
+		. ' ORDER BY username_clean ASC, user_id ASC';
+	$result = $db->sql_query($sql);
+	if (!$result)
+	{
+		lbbs_fail('query_failed', 'unable to list users');
+	}
+
+	$count = 0;
+	while ($row = $db->sql_fetchrow($result))
+	{
+		if ($count >= 100000)
+		{
+			break;
+		}
+		$count++;
+		lbbs_emit(array(
+			'type'          => 'user',
+			'uid'           => (int) $row['user_id'],
+			'username'      => (string) $row['username'],
+			'signup_dt'     => (int) $row['user_regdate'],
+			'last_login_dt' => (int) $row['user_lastvisit'],
+			'birthday'      => lbbs_birthday_timestamp($row['user_birthday'] ?? ''),
+			'exp'           => (int) $row['user_posts'],
+		));
+	}
+	$db->sql_freeresult($result);
+
+	lbbs_emit(array(
+		'type'       => 'end',
+		'ok'         => true,
+		'count'      => $count,
+		'user_count' => $count,
+	));
+}
+
 function lbbs_online_update($req)
 {
 	global $db;
@@ -2009,6 +2081,10 @@ while (($raw = fgets(STDIN)) !== false)
 
 		case 'online_list':
 			lbbs_online_list($req);
+			break;
+
+		case 'user_list':
+			lbbs_user_list($req);
 			break;
 
 		case 'offline':

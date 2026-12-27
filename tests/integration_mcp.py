@@ -17,6 +17,7 @@ installation whose config.php is already configured.
 """
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -145,6 +146,11 @@ class PhpBBTest:
     def worker_online_list(self):
         end, records = self.worker_call({'action': 'online_list'})
         users = [r for r in records if r.get('type') == 'online_user']
+        return end, users
+
+    def worker_user_list(self):
+        end, records = self.worker_call({'action': 'user_list'})
+        users = [r for r in records if r.get('type') == 'user']
         return end, users
 
     # ---------- HTTP / phpBB MCP ----------
@@ -1027,6 +1033,119 @@ innd_max_article 65536
             self.php_helper('online_delete', input_text=json.dumps(list(session_ids.values())))
             self.purge_cache()
 
+    def test_user_list_flow(self):
+        c = self.checks
+        admin_id = self.args.admin_id
+        bot = self.query(
+            "SELECT user_id, user_type FROM phpbb_users "
+            f"WHERE user_id > 1 AND user_id <> {admin_id} "
+            "AND user_type IN (1, 2) ORDER BY user_id LIMIT 1")
+        c.check(len(bot) == 1, 'found a guest/bot user fixture')
+        if not bot:
+            return
+        bot_id = int(bot[0]['user_id'])
+        snapshots = self.query(
+            "SELECT user_id, user_type, user_regdate, user_lastvisit, user_posts, user_birthday "
+            f"FROM phpbb_users WHERE user_id IN ({admin_id}, {bot_id}) ORDER BY user_id")
+        self.baseline.setdefault('user_snapshots', []).extend(snapshots)
+
+        def restore_snapshots():
+            for snapshot in snapshots:
+                payload = {k: snapshot[k] for k in (
+                    'user_type', 'user_regdate', 'user_lastvisit',
+                    'user_posts', 'user_birthday') if k in snapshot}
+                self.php_helper('set_user_fields', snapshot['user_id'],
+                                input_text=json.dumps(payload))
+
+        def expected_users():
+            return self.query(
+                "SELECT user_id, username FROM phpbb_users "
+                "WHERE user_type IN (0, 3) ORDER BY username_clean ASC, user_id ASC "
+                "LIMIT 100000")
+
+        try:
+            end, users = self.worker_user_list()
+            expected = expected_users()
+            c.eq(int(end['user_count']), len(users), 'user_list user_count matches emitted records')
+            c.eq(int(end['count']), len(users), 'user_list end count matches emitted records')
+            c.eq([int(u['uid']) for u in users], [int(r['user_id']) for r in expected],
+                 'user_list order matches username_clean, user_id')
+            c.eq([u['username'] for u in users], [r['username'] for r in expected],
+                 'user_list username matches phpbb_users')
+            c.check(all(int(u['uid']) not in (1, bot_id) for u in users),
+                    'user_list excludes guest and bot/inactive rows')
+
+            self.php_helper('set_user_fields', admin_id, input_text=json.dumps({
+                'user_regdate': 1700000000,
+                'user_lastvisit': 1700000123,
+                'user_posts': 42,
+                'user_birthday': ' 5-11-1990',
+            }))
+            _end, users = self.worker_user_list()
+            admin = next((u for u in users if int(u['uid']) == admin_id), None)
+            c.check(admin is not None, 'user_list includes admin founder row')
+            if admin is not None:
+                c.eq(int(admin['signup_dt']), 1700000000,
+                     'user_list signup_dt maps user_regdate')
+                c.eq(int(admin['last_login_dt']), 1700000123,
+                     'user_list last_login_dt maps user_lastvisit')
+                c.eq(int(admin['exp']), 42, 'user_list exp maps user_posts')
+                c.eq(int(admin['birthday']), calendar.timegm((1990, 11, 5, 0, 0, 0)),
+                     'user_list birthday maps DD-MM-YYYY to UTC midnight')
+
+            birthday_cases = [
+                ('29- 2-   0', calendar.timegm((2000, 2, 29, 0, 0, 0)),
+                 'birthday year 0 validates as leap year 2000'),
+                ('29- 2-   1', 0, 'invalid leap-day birthday maps to 0'),
+                ('31- 2-1990', 0, 'invalid day birthday maps to 0'),
+                ('not-a-date', 0, 'malformed birthday maps to 0'),
+                ('', 0, 'empty birthday maps to 0'),
+            ]
+            for value, expected_birthday, message in birthday_cases:
+                self.php_helper('set_user_fields', admin_id, input_text=json.dumps({
+                    'user_birthday': value,
+                }))
+                _end, users = self.worker_user_list()
+                admin = next((u for u in users if int(u['uid']) == admin_id), None)
+                c.check(admin is not None, f'user_list includes admin for birthday {value!r}')
+                if admin is not None:
+                    c.eq(int(admin['birthday']), expected_birthday, message)
+
+            for user_type in (1, 2):
+                self.php_helper('set_user_fields', bot_id, input_text=json.dumps({
+                    'user_type': user_type,
+                }))
+                _end, users = self.worker_user_list()
+                c.check(all(int(u['uid']) != bot_id for u in users),
+                        f'user_list excludes user_type={user_type}')
+
+            self.php_helper('set_user_fields', bot_id, input_text=json.dumps({
+                'user_type': 0,
+                'user_regdate': 1700001000,
+                'user_lastvisit': 1700001100,
+                'user_posts': 7,
+                'user_birthday': ' 1- 1-2000',
+            }))
+            end, users = self.worker_user_list()
+            expected = expected_users()
+            uids = [int(u['uid']) for u in users]
+            c.check(bot_id in uids, 'user_list includes promoted user_type=0 row')
+            c.eq(uids, [int(r['user_id']) for r in expected],
+                 'user_list ordering includes promoted row')
+            c.eq(int(end['user_count']), len(users),
+                 'user_list user_count includes promoted row')
+            bot_row = next((u for u in users if int(u['uid']) == bot_id), None)
+            if bot_row is not None:
+                c.eq(int(bot_row['signup_dt']), 1700001000,
+                     'promoted user signup_dt maps user_regdate')
+                c.eq(int(bot_row['last_login_dt']), 1700001100,
+                     'promoted user last_login_dt maps user_lastvisit')
+                c.eq(int(bot_row['exp']), 7, 'promoted user exp maps user_posts')
+                c.eq(int(bot_row['birthday']), calendar.timegm((2000, 1, 1, 0, 0, 0)),
+                     'promoted user birthday maps DD-MM-YYYY')
+        finally:
+            restore_snapshots()
+
     def test_signature_notify_mapping(self, forum_id):
         c = self.checks
         end, _ = self.worker_call({
@@ -1227,6 +1346,7 @@ innd_max_article 65536
         self.test_view_log_flow(self.temp_forum_id)
         self.test_favorite_flow(self.temp_forum_id)
         self.test_online_list_flow()
+        self.test_user_list_flow()
         c = self.checks
         c.eq(self.post_enable_sig(backend_topic['posts'][0]), 0,
              'omitted sign_id maps to enable_sig=0')

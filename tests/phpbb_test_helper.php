@@ -7,7 +7,7 @@
  * Usage: php phpbb_test_helper.php <phpbb_root> <command> [args...]
  * Commands: set_password, restore_password, create_forum, clear_tracking,
  *           online_insert, online_delete, set_user_allow_viewonline, set_config,
- *           query, cleanup
+ *           set_user_fields, query, cleanup
  */
 
 if ($argc < 3)
@@ -244,6 +244,36 @@ elseif ($command === 'set_user_allow_viewonline')
 	$stmt->execute(array($value, $uid));
 	echo "ok\n";
 }
+elseif ($command === 'set_user_fields')
+{
+	if (!isset($argv[3]))
+	{
+		fail('set_user_fields requires uid and a JSON object of fields');
+	}
+	$uid = (int) $argv[3];
+	$fields = json_decode(read_stdin(), true);
+	if (!is_array($fields) || count($fields) === 0)
+	{
+		fail('set_user_fields requires a non-empty JSON object');
+	}
+	$allowed = array('user_type', 'user_regdate', 'user_lastvisit', 'user_posts',
+		'user_birthday', 'user_allow_viewonline');
+	$sets = array();
+	$params = array();
+	foreach ($fields as $column => $value)
+	{
+		if (!is_string($column) || !in_array($column, $allowed, true))
+		{
+			fail("unsupported user field: $column");
+		}
+		$sets[] = "$column = ?";
+		$params[] = ($column === 'user_birthday') ? (string) $value : (int) $value;
+	}
+	$params[] = $uid;
+	$stmt = $pdo->prepare("UPDATE {$prefix}users SET " . implode(', ', $sets) . " WHERE user_id = ?");
+	$stmt->execute($params);
+	echo "ok\n";
+}
 elseif ($command === 'set_config')
 {
 	if (!isset($argv[4]) || preg_match('/^[a-z0-9_]+$/', $argv[3]) !== 1)
@@ -359,6 +389,36 @@ elseif ($command === 'cleanup')
 				fail("online session_id must be 32 hex characters: $session_id");
 			}
 			$del_stmt->execute(array((string) $session_id));
+		}
+	}
+	if (isset($cfg['user_snapshots']) && is_array($cfg['user_snapshots']))
+	{
+		$snapshot_columns = array('user_type', 'user_regdate', 'user_lastvisit',
+			'user_posts', 'user_birthday', 'user_allow_viewonline');
+		foreach ($cfg['user_snapshots'] as $snapshot)
+		{
+			if (!is_array($snapshot) || !isset($snapshot['user_id']))
+			{
+				fail('user snapshot requires user_id');
+			}
+			$sets = array();
+			$params = array();
+			foreach ($snapshot_columns as $column)
+			{
+				if (array_key_exists($column, $snapshot))
+				{
+					$sets[] = "$column = ?";
+					$params[] = ($column === 'user_birthday') ? (string) $snapshot[$column]
+						: (int) $snapshot[$column];
+				}
+			}
+			if (count($sets) > 0)
+			{
+				$params[] = (int) $snapshot['user_id'];
+				$stmt = $pdo->prepare("UPDATE {$prefix}users SET " . implode(', ', $sets)
+					. " WHERE user_id = ?");
+				$stmt->execute($params);
+			}
 		}
 	}
 	if (isset($cfg['user_id'], $cfg['user_posts']))
