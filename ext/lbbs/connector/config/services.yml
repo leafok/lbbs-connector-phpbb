@@ -8,3 +8,14 @@ services:
             - '%core.table_prefix%'
         tags:
             - { name: event.listener }
+
+    lbbs.connector.cron.prune_change_log:
+        class: lbbs\connector\cron\prune_change_log
+        arguments:
+            - '@config'
+            - '@dbal.conn'
+            - '%core.table_prefix%'
+        calls:
+            - [set_name, [cron.task.lbbs.prune_change_log]]
+        tags:
+            - { name: cron.task }
