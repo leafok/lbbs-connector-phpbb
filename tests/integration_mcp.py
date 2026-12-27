@@ -406,7 +406,7 @@ class PhpBBTest:
         env['LBBS_PHPBB_ROOT'] = self.phpbb_root
         env['LBBS_PHPBB_WORKER'] = self.worker
         subprocess.run(
-            ['php', os.path.join(lbbs_root, 'utils', 'phpbb', 'gen_section_menu_phpbb.php'),
+            ['php', os.path.join(lbbs_root, 'utils', 'bin', 'gen_section_menu_phpbb.php'),
              os.path.join(rt, 'var', 'menu_merged.conf')],
             cwd=lbbs_root, env=env, capture_output=True, text=True, check=True)
 
