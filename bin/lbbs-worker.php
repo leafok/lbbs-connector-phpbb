@@ -1814,6 +1814,8 @@ while (($raw = fgets(STDIN)) !== false)
 			}
 
 			$row = $result['user_row'];
+			lbbs_set_user_context($row, $client_ip);
+			$is_admin = $auth->acl_get('a_') ? 1 : 0;
 			lbbs_emit(array(
 				'type'          => 'end',
 				'ok'            => true,
@@ -1825,6 +1827,7 @@ while (($raw = fgets(STDIN)) !== false)
 				'group_id'      => (int) $row['group_id'],
 				'user_posts'    => (int) $row['user_posts'],
 				'user_regdate'  => (int) $row['user_regdate'],
+				'is_admin'      => $is_admin,
 				'client_ip'     => $client_ip,
 			));
 			break;

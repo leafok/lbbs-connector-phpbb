@@ -1328,6 +1328,10 @@ innd_max_article 65536
 
         self.start_server()
         self.login()
+        end, _ = self.worker_call({
+            'action': 'auth', 'username': self.args.admin_username,
+            'password': self.admin_password, 'client_ip': '127.0.0.1'})
+        self.checks.eq(int(end.get('is_admin', 0)), 1, 'auth reports admin for phpBB administrator')
 
         # Fixtures are created through the worker (phpBB submit_post) as admin.
         lock_topic = self.make_topic('MCP Lock Sticky', 1, self.args.forum_id)

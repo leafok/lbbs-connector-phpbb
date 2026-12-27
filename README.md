@@ -119,7 +119,7 @@ Actions:
 |---|---|
 | `ping` | phpBB version, table prefix, required tables/change log presence |
 | `board_url` | board URL from phpBB's `generate_board_url()` (used to build attachment download links) |
-| `auth` | verify credentials through phpBB's DB auth provider; uses `client_ip` for attempts |
+| `auth` | verify credentials through phpBB's DB auth provider; uses `client_ip` for attempts; end record carries `is_admin` (0/1) indicating whether the user has any phpBB ACP (`a_*`) permission |
 | `boards` | forum list with effective `can_read/can_post/can_reply/can_moderate` and `article_count` for `uid` |
 | `snapshot` | posts ordered by `post_id`, cursor = last `post_id` |
 | `changes` | change-log rows with cursor = last `change_id`; post rows include current article data; topic rows expand to their posts |

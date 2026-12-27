@@ -93,7 +93,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 |---|---|
 | `ping` | phpBB 版本、表前缀、必需表/变更日志是否存在 |
 | `board_url` | 来自 phpBB `generate_board_url()` 的论坛地址（用于生成附件下载链接） |
-| `auth` | 通过 phpBB 的数据库认证提供器校验凭据；使用 `client_ip` 记录登录尝试 |
+| `auth` | 通过 phpBB 的数据库认证提供器校验凭据；使用 `client_ip` 记录登录尝试；结束记录包含 `is_admin`（0/1），表示用户是否具有任意 phpBB ACP（`a_*`）权限 |
 | `boards` | 返回 `uid` 对应各版块的论坛列表及实际生效的 `can_read/can_post/can_reply/can_moderate` 和 `article_count` |
 | `snapshot` | 按 `post_id` 排序的帖子，游标 = 最后一个 `post_id` |
 | `changes` | 变更日志行，游标 = 最后一个 `change_id`；帖子行附带当前文章数据；主题行会展开为其帖子 |
