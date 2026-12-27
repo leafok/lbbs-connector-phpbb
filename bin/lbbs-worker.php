@@ -957,6 +957,96 @@ function lbbs_delete_post($req)
 	));
 }
 
+function lbbs_online_action($session_page)
+{
+	$page = html_entity_decode(trim((string) $session_page), ENT_QUOTES, 'UTF-8');
+	if ($page === '')
+	{
+		return 'WWW';
+	}
+
+	$qpos = strpos($page, '?');
+	$path = ($qpos === false) ? $page : substr($page, 0, $qpos);
+	$query = ($qpos === false) ? '' : substr($page, $qpos + 1);
+	$path = preg_replace('#^(?:\./|\.\./|/)+#', '', $path);
+	$path = strtolower($path);
+
+	$params = array();
+	if ($query !== '')
+	{
+		parse_str($query, $params);
+	}
+	$mode = (isset($params['mode']) && is_scalar($params['mode'])) ? strtolower((string) $params['mode']) : '';
+	$i = (isset($params['i']) && is_scalar($params['i'])) ? strtolower((string) $params['i']) : '';
+
+	if ($path === 'index.php')
+	{
+		return 'MENU';
+	}
+	if ($path === 'viewforum.php' || $path === 'viewtopic.php')
+	{
+		return 'VIEW_ARTICLE';
+	}
+	if ($path === 'posting.php')
+	{
+		if ($mode === 'reply' || $mode === 'quote')
+		{
+			return 'REPLY_ARTICLE';
+		}
+		if ($mode === 'edit' || $mode === 'editpost')
+		{
+			return 'EDIT_ARTICLE';
+		}
+		return 'POST_ARTICLE';
+	}
+	if ($path === 'viewonline.php')
+	{
+		return 'USER_ONLINE';
+	}
+	if ($path === 'memberlist.php')
+	{
+		if ($mode === 'email' || $mode === 'contact' || $mode === 'contactadmin')
+		{
+			return 'SEND_MAIL';
+		}
+		return 'USER_LIST';
+	}
+	if ($path === 'download/file.php')
+	{
+		return 'VIEW_FILE';
+	}
+	if ($path === 'ucp.php')
+	{
+		if ($i === 'pm')
+		{
+			if ($mode === 'compose' || $mode === 'reply' || $mode === 'quote')
+			{
+				return 'SEND_MAIL';
+			}
+			if ($mode === 'view' || $mode === 'read')
+			{
+				return 'VIEW_MAIL';
+			}
+			return 'MAIL_LIST';
+		}
+		if ($i === 'ucp_main' || $i === 'main')
+		{
+			if ($mode === 'bookmarks' || $mode === 'favourites' || $mode === 'favorites')
+			{
+				return 'ARTICLE_FAVOR';
+			}
+			return 'MENU';
+		}
+		if ($i === 'ucp_zebra')
+		{
+			return 'USER_FRIEND';
+		}
+		return 'MENU';
+	}
+
+	return 'WWW';
+}
+
 function lbbs_online_page($action, $forum_id)
 {
 	$action = trim((string) $action);
@@ -982,8 +1072,111 @@ function lbbs_online_page($action, $forum_id)
 		$mode = ($upper === 'REPLY_ARTICLE') ? 'reply' : (($upper === 'EDIT_ARTICLE') ? 'edit' : 'post');
 		return array('posting.php?mode=' . $mode . ($forum_id > 0 ? '&f=' . $forum_id : ''), $forum_id);
 	}
+	if ($upper === 'MAIL_LIST')
+	{
+		return array('ucp.php?i=pm&folder=inbox', 0);
+	}
+	if ($upper === 'SEND_MAIL')
+	{
+		return array('ucp.php?i=pm&mode=compose', 0);
+	}
+	if ($upper === 'VIEW_MAIL')
+	{
+		return array('ucp.php?i=pm&mode=view', 0);
+	}
+	if ($upper === 'ARTICLE_FAVOR')
+	{
+		return array('ucp.php?i=ucp_main&mode=bookmarks', 0);
+	}
+	if ($upper === 'USER_FRIEND')
+	{
+		return array('ucp.php?i=ucp_zebra&mode=friends', 0);
+	}
+	if ($upper === 'USER_LIST')
+	{
+		return array('memberlist.php', 0);
+	}
+	if ($upper === 'USER_ONLINE')
+	{
+		return array('viewonline.php', 0);
+	}
+	if ($upper === 'VIEW_FILE')
+	{
+		return array('download/file.php', 0);
+	}
 
 	return array('index.php', 0);
+}
+
+function lbbs_online_list($req)
+{
+	global $db, $config;
+
+	$window_min = isset($config['load_online_time']) ? (int) $config['load_online_time'] : 15;
+	if ($window_min < 0)
+	{
+		$window_min = 0;
+	}
+	$threshold = time() - $window_min * 60;
+
+	$sql = 'SELECT COUNT(DISTINCT session_ip) AS guest_count FROM ' . SESSIONS_TABLE
+		. ' WHERE session_user_id = ' . ANONYMOUS . ' AND session_time >= ' . $threshold;
+	$result = $db->sql_query($sql);
+	if (!$result)
+	{
+		lbbs_fail('query_failed', 'unable to count online guests');
+	}
+	$row = $db->sql_fetchrow($result);
+	$db->sql_freeresult($result);
+	$guest_count = ($row && isset($row['guest_count'])) ? (int) $row['guest_count'] : 0;
+
+	$sql = 'SELECT s.session_user_id, s.session_id, s.session_ip, s.session_page, '
+		. 's.session_start, s.session_time, u.username FROM ' . SESSIONS_TABLE . ' s '
+		. 'INNER JOIN ' . USERS_TABLE . ' u ON u.user_id = s.session_user_id '
+		. 'WHERE s.session_user_id <> ' . ANONYMOUS
+		. ' AND s.session_time >= ' . $threshold
+		. ' AND s.session_viewonline = 1 AND u.user_allow_viewonline = 1 '
+		. 'ORDER BY s.session_time DESC, s.session_id DESC';
+	$result = $db->sql_query($sql);
+	if (!$result)
+	{
+		lbbs_fail('query_failed', 'unable to list online users');
+	}
+
+	$seen = array();
+	$user_count = 0;
+	while ($row = $db->sql_fetchrow($result))
+	{
+		$uid = (int) $row['session_user_id'];
+		if ($uid <= 0 || isset($seen[$uid]))
+		{
+			continue;
+		}
+		if ($user_count >= 10000)
+		{
+			break;
+		}
+		$seen[$uid] = true;
+		$user_count++;
+		lbbs_emit(array(
+			'type'           => 'online_user',
+			'uid'            => $uid,
+			'username'       => (string) $row['username'],
+			'session_id'     => (string) $row['session_id'],
+			'ip'             => (string) $row['session_ip'],
+			'current_action' => lbbs_online_action($row['session_page'] ?? ''),
+			'login_tm'       => (int) $row['session_start'],
+			'last_tm'        => (int) $row['session_time'],
+		));
+	}
+	$db->sql_freeresult($result);
+
+	lbbs_emit(array(
+		'type'        => 'end',
+		'ok'          => true,
+		'user_count'  => $user_count,
+		'guest_count' => $guest_count,
+	));
 }
 
 function lbbs_online_update($req)
@@ -1812,6 +2005,10 @@ while (($raw = fgets(STDIN)) !== false)
 
 		case 'online':
 			lbbs_online_update($req);
+			break;
+
+		case 'online_list':
+			lbbs_online_list($req);
 			break;
 
 		case 'offline':

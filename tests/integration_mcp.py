@@ -142,6 +142,11 @@ class PhpBBTest:
         self.cursor, articles, changes = self.worker_changes(self.cursor)
         return articles, changes
 
+    def worker_online_list(self):
+        end, records = self.worker_call({'action': 'online_list'})
+        users = [r for r in records if r.get('type') == 'online_user']
+        return end, users
+
     # ---------- HTTP / phpBB MCP ----------
 
     def start_server(self):
@@ -855,6 +860,173 @@ innd_max_article 65536
         reads = self.view_log_aids(uid)
         c.check(reply_a2 in reads, 'view_log includes latest viewed post')
 
+    def test_online_list_flow(self):
+        c = self.checks
+        uid = self.args.admin_id
+        original_window = self.baseline['config_values'].get('load_online_time', '15')
+        original_flag = int(self.baseline.get('user_allow_viewonline', 1))
+        session_ids = {}
+
+        def new_sid(name):
+            sid = secrets.token_hex(16)
+            session_ids[name] = sid
+            self.baseline.setdefault('online_sessions', []).append(sid)
+            return sid
+
+        admin_old = new_sid('admin_old')
+        admin_new = new_sid('admin_new')
+        admin_hidden = new_sid('admin_hidden')
+        admin_stale = new_sid('admin_stale')
+        guest_a1 = new_sid('guest_a1')
+        guest_a2 = new_sid('guest_a2')
+        guest_b = new_sid('guest_b')
+        guest_stale = new_sid('guest_stale')
+        map_sid = new_sid('map')
+
+        self.php_helper('set_user_allow_viewonline', uid, '1')
+        self.php_helper('set_config', 'load_online_time', '1')
+        self.purge_cache()
+        try:
+            end_base, users_base = self.worker_online_list()
+            base_guest = int(end_base['guest_count'])
+            base_uids = [int(u['uid']) for u in users_base]
+            c.eq(len(base_uids), len(set(base_uids)),
+                 'online_list dedupes baseline registered sessions')
+            c.eq(int(end_base['user_count']), len(users_base),
+                 'online_list user_count matches emitted records')
+
+            now = int(time.time())
+            used = {r['session_ip'] for r in self.query(
+                "SELECT DISTINCT session_ip FROM phpbb_sessions "
+                f"WHERE session_user_id = 1 AND session_time >= {now - 60}")}
+            candidates = ([f'203.0.113.{i}' for i in range(200, 240)] +
+                          [f'198.51.100.{i}' for i in range(200, 240)])
+            guest_ips = [ip for ip in candidates if ip not in used][:3]
+            c.check(len(guest_ips) == 3, 'found three unused guest fixture IPs')
+            guest_a, guest_b_ip, guest_stale_ip = guest_ips
+
+            sessions = [
+                {'session_id': admin_old, 'session_user_id': uid,
+                 'session_last_visit': now - 300, 'session_start': now - 300,
+                 'session_time': now + 10, 'session_ip': '203.0.113.101',
+                 'session_page': 'viewtopic.php?f=2&t=1', 'session_viewonline': 1,
+                 'session_forum_id': 2},
+                {'session_id': admin_new, 'session_user_id': uid,
+                 'session_last_visit': now - 200, 'session_start': now - 150,
+                 'session_time': now + 20, 'session_ip': '203.0.113.102',
+                 'session_page': 'posting.php?mode=reply&f=2', 'session_viewonline': 1,
+                 'session_forum_id': 2},
+                {'session_id': admin_hidden, 'session_user_id': uid,
+                 'session_last_visit': now - 100, 'session_start': now - 90,
+                 'session_time': now + 40, 'session_ip': '203.0.113.103',
+                 'session_page': 'posting.php?mode=edit&f=2', 'session_viewonline': 0,
+                 'session_forum_id': 2},
+                {'session_id': admin_stale, 'session_user_id': uid,
+                 'session_last_visit': now - 400, 'session_start': now - 400,
+                 'session_time': now - 120, 'session_ip': '203.0.113.104',
+                 'session_page': 'viewforum.php?f=2', 'session_viewonline': 1,
+                 'session_forum_id': 2},
+                {'session_id': guest_a1, 'session_user_id': 1,
+                 'session_last_visit': now, 'session_start': now - 30,
+                 'session_time': now + 5, 'session_ip': guest_a,
+                 'session_page': 'index.php', 'session_viewonline': 1},
+                {'session_id': guest_a2, 'session_user_id': 1,
+                 'session_last_visit': now, 'session_start': now - 20,
+                 'session_time': now + 6, 'session_ip': guest_a,
+                 'session_page': 'viewforum.php?f=2', 'session_viewonline': 1},
+                {'session_id': guest_b, 'session_user_id': 1,
+                 'session_last_visit': now, 'session_start': now - 10,
+                 'session_time': now + 7, 'session_ip': guest_b_ip,
+                 'session_page': 'viewtopic.php?f=2&t=1', 'session_viewonline': 1},
+                {'session_id': guest_stale, 'session_user_id': 1,
+                 'session_last_visit': now - 200, 'session_start': now - 200,
+                 'session_time': now - 120, 'session_ip': guest_stale_ip,
+                 'session_page': 'index.php', 'session_viewonline': 1},
+            ]
+            self.php_helper('online_insert', input_text=json.dumps(sessions))
+
+            end, users = self.worker_online_list()
+            c.eq(int(end['user_count']), len(users),
+                 'online_list user_count includes each emitted registered row once')
+            c.eq(int(end['guest_count']), base_guest + 2,
+                 'guest_count adds distinct fresh guest IPs only')
+            admin_rows = [u for u in users if int(u['uid']) == uid]
+            c.eq(len(admin_rows), 1, 'online_list dedupes multiple sessions per uid')
+            admin = admin_rows[0]
+            c.eq(admin['session_id'], admin_new,
+                 'deduplication keeps the newest public session')
+            c.eq(admin['current_action'], 'REPLY_ARTICLE',
+                 'posting.php reply maps to REPLY_ARTICLE')
+            c.eq(admin['ip'], '203.0.113.102', 'online row keeps session ip')
+            c.eq(int(admin['login_tm']), now - 150, 'online row maps session_start to login_tm')
+            c.eq(int(admin['last_tm']), now + 20, 'online row maps session_time to last_tm')
+            emitted_sids = {u['session_id'] for u in users}
+            c.check(admin_hidden not in emitted_sids,
+                    'session_viewonline=0 hides that session')
+            c.check(admin_stale not in emitted_sids,
+                    'load_online_time window excludes older registered sessions')
+            c.check(not any(int(u['uid']) in (0, 1) for u in users),
+                    'anonymous guest sessions are not emitted as registered users')
+
+            defined_actions = {
+                'ARTICLE_FAVOR', 'BBS_NET', 'CHICKEN', 'EDIT_ARTICLE', 'LOGIN',
+                'MAIL_LIST', 'MENU', 'POST_ARTICLE', 'REPLY_ARTICLE', 'SEND_MAIL',
+                'TOP10_MENU', 'USER_FRIEND', 'USER_LIST', 'USER_ONLINE',
+                'VIEW_ARTICLE', 'VIEW_FILE', 'VIEW_MAIL', 'WWW',
+            }
+            c.check(all(u['current_action'] in defined_actions for u in users),
+                    'every online action is a defined LBBS user_action_map name')
+
+            self.php_helper('set_user_allow_viewonline', uid, '0')
+            _end_hidden, users_hidden = self.worker_online_list()
+            c.check(all(int(u['uid']) != uid for u in users_hidden),
+                    'user_allow_viewonline=0 hides all sessions of that user')
+            self.php_helper('set_user_allow_viewonline', uid, original_flag)
+
+            page_map = [
+                ('', 'WWW'),
+                ('index.php', 'MENU'),
+                ('./viewtopic.php?f=2&amp;t=1&amp;start=10', 'VIEW_ARTICLE'),
+                ('viewforum.php?f=2', 'VIEW_ARTICLE'),
+                ('posting.php?mode=reply&amp;f=2', 'REPLY_ARTICLE'),
+                ('posting.php?mode=quote&f=2&p=1', 'REPLY_ARTICLE'),
+                ('posting.php?mode=edit&f=2&p=1', 'EDIT_ARTICLE'),
+                ('posting.php?mode=post&f=2', 'POST_ARTICLE'),
+                ('viewonline.php', 'USER_ONLINE'),
+                ('memberlist.php?mode=email&u=2', 'SEND_MAIL'),
+                ('memberlist.php?mode=viewprofile&u=2', 'USER_LIST'),
+                ('download/file.php?id=1', 'VIEW_FILE'),
+                ('ucp.php?i=pm&mode=compose', 'SEND_MAIL'),
+                ('ucp.php?i=pm&mode=reply', 'SEND_MAIL'),
+                ('ucp.php?i=pm&mode=view&p=1', 'VIEW_MAIL'),
+                ('ucp.php?i=pm&folder=inbox', 'MAIL_LIST'),
+                ('ucp.php?i=ucp_main&mode=bookmarks', 'ARTICLE_FAVOR'),
+                ('ucp.php?i=ucp_main&mode=profile', 'MENU'),
+                ('ucp.php?i=ucp_zebra&mode=friends', 'USER_FRIEND'),
+                ('search.php?keywords=test', 'WWW'),
+                ('adm/index.php', 'WWW'),
+                ('app.php/help/faq', 'WWW'),
+            ]
+            for page, expected in page_map:
+                self.php_helper('online_insert', input_text=json.dumps([{
+                    'session_id': map_sid, 'session_user_id': uid,
+                    'session_last_visit': now + 400, 'session_start': now - 100,
+                    'session_time': now + 500, 'session_ip': '203.0.113.150',
+                    'session_page': page, 'session_viewonline': 1,
+                    'session_forum_id': 2,
+                }]))
+                _end_map, users_map = self.worker_online_list()
+                row = next((u for u in users_map if u.get('session_id') == map_sid), None)
+                c.check(row is not None, f'session_page {page!r} is online')
+                if row is not None:
+                    c.eq(row['current_action'], expected,
+                         f'session_page {page!r} maps to {expected}')
+        finally:
+            self.php_helper('set_user_allow_viewonline', uid, original_flag)
+            self.php_helper('set_config', 'load_online_time', original_window)
+            self.php_helper('online_delete', input_text=json.dumps(list(session_ids.values())))
+            self.purge_cache()
+
     def test_signature_notify_mapping(self, forum_id):
         c = self.checks
         end, _ = self.worker_call({
@@ -1020,13 +1192,16 @@ innd_max_article 65536
         self.baseline['config_values'] = {
             r['config_name']: r['config_value'] for r in self.query(
                 "SELECT config_name, config_value FROM phpbb_config "
-                "WHERE config_name IN ('num_posts', 'num_topics', 'num_files', 'upload_dir_size')")
+                "WHERE config_name IN ('num_posts', 'num_topics', 'num_files', "
+                "'upload_dir_size', 'load_online_time')")
         }
         user_posts = self.query(
-            f"SELECT user_posts FROM phpbb_users WHERE user_id={self.args.admin_id}")
+            f"SELECT user_posts, user_allow_viewonline FROM phpbb_users WHERE user_id={self.args.admin_id}")
         if user_posts:
             self.baseline['user_id'] = self.args.admin_id
             self.baseline['user_posts'] = int(user_posts[0]['user_posts'])
+            self.baseline['user_allow_viewonline'] = int(user_posts[0]['user_allow_viewonline'])
+        self.baseline['online_sessions'] = []
 
         self.temp_forum_id = int(json.loads(
             self.php_helper('create_forum', 'MCP Test Forum', self.args.forum_id))['forum_id'])
@@ -1051,6 +1226,7 @@ innd_max_article 65536
         self.test_signature_notify_mapping(self.args.forum_id)
         self.test_view_log_flow(self.temp_forum_id)
         self.test_favorite_flow(self.temp_forum_id)
+        self.test_online_list_flow()
         c = self.checks
         c.eq(self.post_enable_sig(backend_topic['posts'][0]), 0,
              'omitted sign_id maps to enable_sig=0')
@@ -1338,6 +1514,7 @@ innd_max_article 65536
         try:
             if self.baseline is not None:
                 self.php_helper('cleanup', input_text=json.dumps(self.baseline))
+                self.purge_cache()
         except Exception as exc:
             errors.append(f'DB cleanup: {exc}')
         if not os.environ.get('KEEP_TMP'):

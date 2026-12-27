@@ -5,7 +5,9 @@
  * DB/fixture helper for tests/integration_mcp.py.
  *
  * Usage: php phpbb_test_helper.php <phpbb_root> <command> [args...]
- * Commands: set_password, restore_password, create_forum, query, cleanup
+ * Commands: set_password, restore_password, create_forum, clear_tracking,
+ *           online_insert, online_delete, set_user_allow_viewonline, set_config,
+ *           query, cleanup
  */
 
 if ($argc < 3)
@@ -136,6 +138,122 @@ elseif ($command === 'clear_tracking')
 	$pdo->commit();
 	echo "ok\n";
 }
+elseif ($command === 'online_insert')
+{
+	$sessions = json_decode(read_stdin(), true);
+	if (!is_array($sessions))
+	{
+		fail('online_insert requires a JSON array of sessions');
+	}
+	$columns = array(
+		'session_id', 'session_user_id', 'session_last_visit', 'session_start',
+		'session_time', 'session_ip', 'session_browser', 'session_forwarded_for',
+		'session_page', 'session_viewonline', 'session_autologin', 'session_admin',
+		'session_forum_id',
+	);
+	$int_columns = array(
+		'session_user_id', 'session_last_visit', 'session_start', 'session_time',
+		'session_viewonline', 'session_autologin', 'session_admin', 'session_forum_id',
+	);
+	$pdo->beginTransaction();
+	$stmt = $pdo->prepare("REPLACE INTO {$prefix}sessions (" . implode(', ', $columns) . ') VALUES ('
+		. implode(', ', array_fill(0, count($columns), '?')) . ')');
+	foreach ($sessions as $session)
+	{
+		if (!is_array($session) || !isset($session['session_id']))
+		{
+			fail('each online session requires session_id');
+		}
+		$session_id = strtolower((string) $session['session_id']);
+		if (preg_match('/^[0-9a-f]{32}$/', $session_id) !== 1)
+		{
+			fail("online session_id must be 32 hex characters: $session_id");
+		}
+		$row = array(
+			'session_id'            => $session_id,
+			'session_user_id'       => 0,
+			'session_last_visit'    => 0,
+			'session_start'         => 0,
+			'session_time'          => 0,
+			'session_ip'            => '127.0.0.1',
+			'session_browser'       => 'LBBS-Test',
+			'session_forwarded_for' => '',
+			'session_page'          => '',
+			'session_viewonline'    => 1,
+			'session_autologin'     => 0,
+			'session_admin'         => 0,
+			'session_forum_id'      => 0,
+		);
+		foreach ($row as $column => $default)
+		{
+			if (array_key_exists($column, $session))
+			{
+				$row[$column] = in_array($column, $int_columns, true)
+					? (int) $session[$column]
+					: (string) $session[$column];
+			}
+		}
+		$phpbb_row = array();
+		foreach ($columns as $column)
+		{
+			$phpbb_row[] = $row[$column];
+		}
+		$stmt->execute($phpbb_row);
+	}
+	$pdo->commit();
+	echo "ok\n";
+}
+elseif ($command === 'online_delete')
+{
+	$ids = json_decode(read_stdin(), true);
+	if (!is_array($ids))
+	{
+		fail('online_delete requires a JSON array of session ids');
+	}
+	$ids = array_values($ids);
+	if (count($ids) === 0)
+	{
+		echo "ok\n";
+		exit(0);
+	}
+	foreach ($ids as $session_id)
+	{
+		if (preg_match('/^[0-9a-f]{32}$/', (string) $session_id) !== 1)
+		{
+			fail("online session_id must be 32 hex characters: $session_id");
+		}
+	}
+	$pdo->beginTransaction();
+	$stmt = $pdo->prepare("DELETE FROM {$prefix}sessions WHERE session_id = ?");
+	foreach ($ids as $session_id)
+	{
+		$stmt->execute(array((string) $session_id));
+	}
+	$pdo->commit();
+	echo "ok\n";
+}
+elseif ($command === 'set_user_allow_viewonline')
+{
+	if (!isset($argv[4]))
+	{
+		fail('set_user_allow_viewonline requires uid and 0/1 value');
+	}
+	$uid = (int) $argv[3];
+	$value = ((int) $argv[4] !== 0) ? 1 : 0;
+	$stmt = $pdo->prepare("UPDATE {$prefix}users SET user_allow_viewonline = ? WHERE user_id = ?");
+	$stmt->execute(array($value, $uid));
+	echo "ok\n";
+}
+elseif ($command === 'set_config')
+{
+	if (!isset($argv[4]) || preg_match('/^[a-z0-9_]+$/', $argv[3]) !== 1)
+	{
+		fail('set_config requires a config name and value');
+	}
+	$stmt = $pdo->prepare("UPDATE {$prefix}config SET config_value = ? WHERE config_name = ?");
+	$stmt->execute(array((string) $argv[4], (string) $argv[3]));
+	echo "ok\n";
+}
 elseif ($command === 'query')
 {
 	$sql = trim(read_stdin());
@@ -231,10 +349,27 @@ elseif ($command === 'cleanup')
 			$stmt->execute(array((string) $value, (string) $name));
 		}
 	}
+	if (isset($cfg['online_sessions']) && is_array($cfg['online_sessions']) && count($cfg['online_sessions']) > 0)
+	{
+		$del_stmt = $pdo->prepare("DELETE FROM {$prefix}sessions WHERE session_id = ?");
+		foreach ($cfg['online_sessions'] as $session_id)
+		{
+			if (preg_match('/^[0-9a-f]{32}$/', (string) $session_id) !== 1)
+			{
+				fail("online session_id must be 32 hex characters: $session_id");
+			}
+			$del_stmt->execute(array((string) $session_id));
+		}
+	}
 	if (isset($cfg['user_id'], $cfg['user_posts']))
 	{
 		$stmt = $pdo->prepare("UPDATE {$prefix}users SET user_posts = ? WHERE user_id = ?");
 		$stmt->execute(array((int) $cfg['user_posts'], (int) $cfg['user_id']));
+	}
+	if (isset($cfg['user_id'], $cfg['user_allow_viewonline']))
+	{
+		$stmt = $pdo->prepare("UPDATE {$prefix}users SET user_allow_viewonline = ? WHERE user_id = ?");
+		$stmt->execute(array((int) $cfg['user_allow_viewonline'], (int) $cfg['user_id']));
 	}
 	$pdo->commit();
 	foreach ($attach_files as $attach_file)

@@ -73,6 +73,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 {"action":"view_log_save","uid":84,"aids":[4,5]}
 {"action":"favorite_load","uid":84}
 {"action":"favorite_save","uid":84,"adds":[4],"removes":[7]}
+{"action":"online_list"}
 ```
 
 响应（stdout）：每行一个扁平 JSON 对象；先输出记录行，最后输出 end 行：
@@ -104,6 +105,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 | `view_log_save` | 为 `uid` 标记已读帖子：单调插入或更新 `topics_track` 与 `forums_track` 的 `mark_time`，按主题/版块合并 |
 | `favorite_load` | 返回 `uid` 已收藏的主题，按根文章 AID 排序，记录格式为 `{"type":"favorite","aid":<topic_first_post_id>}` |
 | `favorite_save` | 为 `uid` 添加/删除 phpBB `bookmarks` 记录；变更 AID 通过 `posts.topic_id` 解析到主题，先执行删除再执行添加 |
+| `online_list` | 按 phpBB `load_online_time` 时间窗返回公开可见的在线注册用户，记录格式为 `{"type":"online_user",...}`；结束记录包含 `user_count` 和按唯一 IP 统计的 `guest_count` |
 
 说明：
 
@@ -133,6 +135,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
   `/download/file.php?id=<attach_id>` 生成附件下载链接；worker 不代理下载。
 - 浏览状态使用 phpBB 自有表：`view_log` 为 `post_time <= topics_track.mark_time` 的帖子输出 `{"type":"view","aid":<post_id>}` 行；`view_log_save` 把每个 AID 解析到当前 `topic_id` 和 `forum_id`，取最大的 `post_time`，仅插入缺失行或前进已有 `mark_time`（不减小）。`topics_track.forum_id` 会刷新为主题当前所在版块。
 - 主题收藏使用 phpBB 的 `bookmarks` 表：`favorite_load` 将书签与主题连接，返回每个主题当前的 `topic_first_post_id` 作为收藏 AID。主题重新定根不会改写书签记录；加载会跟随新根，旧的根文章 AID 留给用户自行处理。`favorite_save` 通过 `posts.topic_id` 解析变更 AID，删除对应书签并用 `INSERT IGNORE` 补齐缺失记录；重复添加是幂等的，同一请求同时涉及同一主题的删除与添加时先删除后添加。
+- 在线列表使用 phpBB 的 `sessions` 表，并以 `load_online_time`（分钟）作为时间窗。`guest_count` 为时间窗内 `session_user_id=ANONYMOUS` 的唯一 `session_ip` 数量，与 phpBB `viewonline.php` 一致。注册用户行要求 `session_viewonline=1` 且 `user_allow_viewonline=1`，按最新会话优先排序并按 uid 去重（每个用户保留第一行），最多 10000 行。每条 `online_user` 记录包含 `uid`、`username`、`session_id`、`ip`、`current_action`、`login_tm`（`session_start`）和 `last_tm`（`session_time`）。`session_page` 映射到 LBBS `user_action_map` 中已定义的动作名（版块/主题页映射为 `VIEW_ARTICLE`，发帖模式映射为回复/编辑/发帖动作，以及在线列表、会员列表/邮件、下载和 UCP 私信/收藏/好友页面）；没有对应 LBBS 动作的页面映射为 `WWW`。终端的 `online` 动作使用反向页面映射，使 phpBB `viewonline.php` 与 LBBS 保持一致。
 - 首帖变更使用 `topic / reroot` 变更动作：旧根被分离成自身隐藏链，
   其它所有文章保留在新根链中；被移动的单篇帖子会被分离/重新挂接（拆分/合并帖子）；
   LBBS 核心还提供 `section_list_promote_topic_root()`，用于将非首篇文章提升为主题根。
@@ -156,7 +159,8 @@ python3 tests/integration_mcp.py --phpbb-root /path/to/phpBB3
 操作（锁定/解锁、置顶/普通、移动、拆分、合并帖子、合并主题、fork、删除/恢复主题、
 删除/恢复单篇帖子以及删除/恢复首帖）以及通过 `posting.php` 上传和删除真实附件；
 通过 worker 的 `favorite_load`/`favorite_save` 对 `phpbb_bookmarks` 做收藏读写及主题重定根校验；
-并校验数据库状态和 worker 变更流。当
+通过临时 phpBB 会话和自定义 `load_online_time` 窗口校验 `online_list`（唯一 IP 游客统计、
+隐藏会话过滤、uid 去重及 `session_page` 动作映射）；并校验数据库状态和 worker 变更流。当
 `<lbbs-root>/src/bbsd` 存在时，它还会启动一个临时 LBBS 运行时，检查 loader 是否正确
 应用 reroot/merge 且没有错误。随后它会删除测试数据行、附件文件、变更日志行和临时版块。测试
 需要 `requests` 和 `beautifulsoup4`。如果存在 `install/` 目录，测试期间会临时重命名，
