@@ -212,6 +212,9 @@ forum. It requires
 temporarily renamed during the test and restored afterwards. Use `--skip-bbsd`
 to skip the loader runtime part or `--lbbs-root`/`--bbsd` to point at a build.
 
+See `PHPBB.md` (`End-to-end test`) in the [LBBS repository](https://github.com/leafok/lbbs)
+for the standalone terminal end-to-end test (`tests/test_e2e_phpbb`).
+
 ## License
 
 - This repository, including `ext/` and `bin/lbbs-worker.php`, is licensed

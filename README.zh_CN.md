@@ -171,6 +171,9 @@ python3 tests/integration_mcp.py --phpbb-root /path/to/phpBB3
 结束后恢复。使用 `--skip-bbsd` 可跳过 loader 运行时部分，使用 `--lbbs-root`/`--bbsd`
 可指向一个构建产物。
 
+phpBB 后端的独立终端端到端测试（`tests/test_e2e_phpbb`）说明见
+[LBBS 仓库](https://github.com/leafok/lbbs) 的 `PHPBB.md`「端到端测试」一节。
+
 ## 许可证
 
 - 本仓库（包括 `ext/` 和 `bin/lbbs-worker.php`）采用 **GPL-2.0-only** 许可证
