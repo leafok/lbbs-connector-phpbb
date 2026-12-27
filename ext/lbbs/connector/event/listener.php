@@ -37,6 +37,7 @@ class listener implements EventSubscriberInterface
 			'core.submit_post_end' => 'on_submit_post_end',
 			'core.delete_post_after' => 'on_delete_post_after',
 			'core.delete_posts_after' => 'on_delete_posts_after',
+			'core.delete_attachments_from_database_after' => 'on_delete_attachments_from_database_after',
 			'core.set_post_visibility_after' => 'on_set_post_visibility_after',
 			'core.set_topic_visibility_after' => 'on_set_topic_visibility_after',
 			'core.move_topics_after' => 'on_move_topics_after',
@@ -109,6 +110,28 @@ class listener implements EventSubscriberInterface
 		{
 			$topic_id = isset($topic_ids[$key]) ? $topic_ids[$key] : 0;
 			$this->log_change('post', 'delete', $post_id, $topic_id, 0);
+		}
+	}
+
+	public function on_delete_attachments_from_database_after($event)
+	{
+		if ((int) ($event['num_deleted'] ?? 0) <= 0)
+		{
+			return;
+		}
+
+		$post_ids = isset($event['post_ids']) && is_array($event['post_ids']) ? $event['post_ids'] : array();
+		$topic_ids = isset($event['topic_ids']) && is_array($event['topic_ids']) ? $event['topic_ids'] : array();
+
+		foreach ($post_ids as $key => $post_id)
+		{
+			$post_id = (int) $post_id;
+			if ($post_id <= 0)
+			{
+				continue;
+			}
+			$topic_id = isset($topic_ids[$key]) ? (int) $topic_ids[$key] : 0;
+			$this->log_change('post', 'upsert', $post_id, $topic_id, 0);
 		}
 	}
 

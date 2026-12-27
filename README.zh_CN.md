@@ -8,7 +8,7 @@
 
 - `ext/lbbs/connector/`：phpBB 扩展（GPL-2.0-only）
   - 添加 `phpbb_lbbs_change_log` 表；
-  - 监听帖子/主题事件（`submit_post_end`、`delete_post*`、`set_*_visibility_after`、`move_*_after`）并记录变更；
+  - 监听帖子/主题事件（`submit_post_end`、`delete_post*`、`set_*_visibility_after`、`move_*_after`）以及附件删除事件（`delete_attachments_from_database_after`）并记录变更；
   - 在 ACP **版块配置 → LBBS 菜单** 中增加一个模块，用于调用外部菜单生成器；
   - 注册 phpBB 定时任务 `cron.task.lbbs.prune_change_log`，用于清理旧的
     `phpbb_lbbs_change_log` 记录。
@@ -60,6 +60,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 
 ```json
 {"action":"auth","username":"alice","password":"secret","client_ip":"203.0.113.7"}
+{"action":"board_url"}
 {"action":"boards","uid":84,"client_ip":"203.0.113.7"}
 {"action":"snapshot","cursor":"0","limit":200}
 {"action":"changes","cursor":"0","limit":200}
@@ -85,6 +86,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 | action | 用途 |
 |---|---|
 | `ping` | phpBB 版本、表前缀、必需表/变更日志是否存在 |
+| `board_url` | 来自 phpBB `generate_board_url()` 的论坛地址（用于生成附件下载链接） |
 | `auth` | 通过 phpBB 的数据库认证提供器校验凭据；使用 `client_ip` 记录登录尝试 |
 | `boards` | 返回 `uid` 对应各版块的论坛列表及实际生效的 `can_read/can_post/can_reply/can_moderate` 和 `article_count` |
 | `snapshot` | 按 `post_id` 排序的帖子，游标 = 最后一个 `post_id` |
@@ -102,6 +104,18 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
   而不是 `127.0.0.1`。
 - `content` 是 phpBB 存储的帖子文本（包含 `s9e`/BBCode 标记）；
   BBCode/LML 转换属于 LBBS 后端适配器。
+- `snapshot` 和 `changes` 的文章记录包含 `attachment_count`，以及
+  `n = 1..attachment_count` 对应的 `attach_<n>_id`、`attach_<n>_filename`
+  和 `attach_<n>_size`。仅包含帖子附件（`in_message=0`、`is_orphan=0`），
+  按 `attach_id` 排序，每帖最多 64 个。`edit` 会把帖子现有附件传回
+  `submit_post()`，使 phpBB 保留 `post_attachment` 和 `topic_attachment`。
+- 附件变更日志覆盖范围：发帖/编辑附件会触发 `core.submit_post_end`；通过
+  发帖页、UCP 或 ACP 删除附件会触发
+  `core.delete_attachments_from_database_after` 并记录 `post/upsert` 变更。
+  不触发事件、直接执行 SQL 的附件路径（例如 ACP 将孤立附件重新分配给帖子）
+  以及 `core.mcp_main_fork_sql_after` 之后的附件复制不会被记录；私信附件
+  （`in_message=1`）会被忽略。LBBS 使用 `board_url` 返回的论坛地址加上
+  `/download/file.php?id=<attach_id>` 生成附件下载链接；worker 不代理下载。
 - 首帖变更使用 `topic / reroot` 变更动作：旧根被分离成自身隐藏链，
   其它所有文章保留在新根链中；被移动的单篇帖子会被分离/重新挂接（拆分/合并帖子）；
   LBBS 核心还提供 `section_list_promote_topic_root()`，用于将非首篇文章提升为主题根。

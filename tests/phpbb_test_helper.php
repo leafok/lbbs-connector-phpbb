@@ -141,7 +141,37 @@ elseif ($command === 'cleanup')
 	$forum_id = (int) $cfg['forum_id'];
 	$change_id = (int) $cfg['change_id'];
 	$pdo->exec("SET SESSION sql_mode = ''");
+
+	$upload_path = 'files';
+	$stmt = $pdo->query("SELECT config_value FROM {$prefix}config WHERE config_name = 'upload_path'");
+	$config_upload_path = $stmt->fetchColumn();
+	if ($config_upload_path !== false && trim((string) $config_upload_path) !== '')
+	{
+		$upload_path = trim((string) $config_upload_path, '/');
+	}
+	$attach_files = array();
+	$attach_where = array();
+	if (isset($cfg['attach_id']))
+	{
+		$attach_where[] = 'attach_id > ' . (int) $cfg['attach_id'];
+	}
+	$attach_where[] = '(post_msg_id > ' . $post_id . ' AND in_message = 0)';
+	$stmt = $pdo->query("SELECT physical_filename, thumbnail FROM {$prefix}attachments WHERE " . implode(' OR ', $attach_where));
+	foreach ($stmt->fetchAll() as $att_row)
+	{
+		$physical_filename = basename((string) $att_row['physical_filename']);
+		if ($physical_filename !== '' && $physical_filename !== '.' && $physical_filename !== '..')
+		{
+			$attach_files[] = $upload_path . '/' . $physical_filename;
+			if ((int) $att_row['thumbnail'] !== 0)
+			{
+				$attach_files[] = $upload_path . '/thumb_' . $physical_filename;
+			}
+		}
+	}
+
 	$pdo->beginTransaction();
+	$pdo->exec("DELETE FROM {$prefix}attachments WHERE " . implode(' OR ', $attach_where));
 	$pdo->exec("DELETE FROM {$prefix}posts WHERE post_id > $post_id");
 	$pdo->exec("DELETE FROM {$prefix}topics WHERE topic_id > $topic_id");
 	$pdo->exec("DELETE FROM {$prefix}acl_groups WHERE forum_id > $forum_id");
@@ -186,6 +216,10 @@ elseif ($command === 'cleanup')
 		$stmt->execute(array((int) $cfg['user_posts'], (int) $cfg['user_id']));
 	}
 	$pdo->commit();
+	foreach ($attach_files as $attach_file)
+	{
+		@unlink($phpbb_root . '/' . $attach_file);
+	}
 	echo "ok\n";
 }
 else

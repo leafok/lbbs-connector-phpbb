@@ -10,7 +10,8 @@ backend. The phpBB database stays the single source of truth.
 - `ext/lbbs/connector/`: phpBB extension (GPL-2.0-only)
   - adds the `phpbb_lbbs_change_log` table;
   - listens to post/topic events (`submit_post_end`, `delete_post*`,
-    `set_*_visibility_after`, `move_*_after`) and records mutations;
+    `set_*_visibility_after`, `move_*_after`) and attachment deletion
+    (`delete_attachments_from_database_after`) and records mutations;
   - adds an ACP module under **Board configuration → LBBS menu** that runs the
     external menu generator;
   - registers the `cron.task.lbbs.prune_change_log` phpBB cron task that prunes
@@ -83,6 +84,7 @@ Request (stdin): one JSON object per line, e.g.
 
 ```json
 {"action":"auth","username":"alice","password":"secret","client_ip":"203.0.113.7"}
+{"action":"board_url"}
 {"action":"boards","uid":84,"client_ip":"203.0.113.7"}
 {"action":"snapshot","cursor":"0","limit":200}
 {"action":"changes","cursor":"0","limit":200}
@@ -110,6 +112,7 @@ Actions:
 | action | purpose |
 |---|---|
 | `ping` | phpBB version, table prefix, required tables/change log presence |
+| `board_url` | board URL from phpBB's `generate_board_url()` (used to build attachment download links) |
 | `auth` | verify credentials through phpBB's DB auth provider; uses `client_ip` for attempts |
 | `boards` | forum list with effective `can_read/can_post/can_reply/can_moderate` and `article_count` for `uid` |
 | `snapshot` | posts ordered by `post_id`, cursor = last `post_id` |
@@ -127,6 +130,21 @@ Notes:
   see the terminal client address, not `127.0.0.1`.
 - `content` is phpBB's stored post text (`s9e`/BBCode markers included);
   BBCode/LML conversion belongs to the LBBS backend adapter.
+- `snapshot` and `changes` article records include `attachment_count` and, for
+  `n = 1..attachment_count`, `attach_<n>_id`, `attach_<n>_filename` and
+  `attach_<n>_size`. Only post attachments (`in_message=0`, `is_orphan=0`) are
+  included, ordered by `attach_id`, up to 64 per post. `edit` passes the post's
+  existing attachments back to `submit_post()` so phpBB preserves
+  `post_attachment` and `topic_attachment`.
+- Attachment change-log coverage: posting/editing attachments reaches
+  `core.submit_post_end`; deletions through posting, UCP or ACP trigger
+  `core.delete_attachments_from_database_after` and log a `post/upsert` change.
+  Direct SQL attachment paths without events (for example ACP reassignment of
+  orphans to posts) and the attachment copy performed after
+  `core.mcp_main_fork_sql_after` are not observed. Private-message attachments
+  (`in_message=1`) are ignored. LBBS builds attachment download links from the
+  board URL returned by `board_url` plus
+  `/download/file.php?id=<attach_id>`; the worker does not proxy downloads.
 - First-post changes use a `topic / reroot` change action: the old root is detached
   as its own hidden chain and all other articles stay in the new root chain; moved
   single posts are detached/reparented (split/merge posts); LBBS core also provides

@@ -502,15 +502,18 @@ innd_max_article 65536
                           '\nlog tail:\n' + self.bbsd_log()[-2000:] +
                           '\nerror log:\n' + err[-2000:])
 
-    def web_submit_posting(self, url, message, subject=None):
-        r = self.session.get(self.base + url)
-        soup = BeautifulSoup(r.text, 'lxml')
-        form = None
+    @staticmethod
+    def find_posting_form(soup):
         for f in soup.find_all('form'):
             if f.find('textarea', {'name': 'message'}) is not None and \
                     f.find('input', {'name': 'subject'}) is not None:
-                form = f
-                break
+                return f
+        return None
+
+    def web_submit_posting(self, url, message, subject=None):
+        r = self.session.get(self.base + url)
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = self.find_posting_form(soup)
         if form is None:
             title = soup.title.string if soup.title else ''
             raise TestFailure(f'phpBB posting form not found at {url} (title={title!r})')
@@ -528,6 +531,101 @@ innd_max_article 65536
                               allow_redirects=True)
         if r.status_code != 200:
             raise TestFailure(f'posting POST {url} returned HTTP {r.status_code}')
+        return r
+
+    @staticmethod
+    def posting_page_summary(html):
+        soup = BeautifulSoup(html, 'lxml')
+        title = soup.title.string if soup.title else ''
+        text = ' '.join(soup.get_text(' ', strip=True).split())[-500:]
+        return f'title={title!r}: {text}'
+
+    def web_posting_button(self, form, name):
+        button = form.find('input', {'type': 'submit', 'name': name})
+        if button is None:
+            for candidate in form.find_all('input', {'type': 'submit'}):
+                if (candidate.get('name') or '').startswith(name):
+                    button = candidate
+                    break
+        return button
+
+    def web_post_with_attachment(self, forum_id, subject, message, filename, content):
+        url = 'posting.php?mode=post&f=' + str(forum_id)
+        r = self.session.get(self.base + url)
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = self.find_posting_form(soup)
+        if form is None:
+            raise TestFailure(f'phpBB posting form not found at {url} ({self.posting_page_summary(r.text)})')
+        action = urllib.parse.urljoin(self.base, form.get('action'))
+        data = self.form_fields(form)
+        data['message'] = message
+        data['subject'] = subject
+        add_file = self.web_posting_button(form, 'add_file')
+        if add_file is None or not add_file.get('name'):
+            raise TestFailure('posting form has no add_file button')
+        data[add_file['name']] = add_file.get('value', 'Add File')
+        time.sleep(1.2)
+        r = self.session.post(action, data=data,
+                              files={'fileupload': (filename, content, 'image/png')},
+                              allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'posting upload POST {url} returned HTTP {r.status_code}')
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = self.find_posting_form(soup)
+        if form is None or form.find(
+                'input', {'name': re.compile(r'^attachment_data\[[0-9]+\]\[attach_id\]$')}) is None:
+            raise TestFailure('posting attachment upload did not produce attachment_data: ' +
+                              self.posting_page_summary(r.text))
+        data = self.form_fields(form)
+        data['message'] = message
+        data['subject'] = subject
+        submit = self.web_posting_button(form, 'post')
+        if submit is None or not submit.get('name'):
+            submit = form.find('input', {'type': 'submit'})
+        if submit is not None and submit.get('name'):
+            data[submit['name']] = submit.get('value', 'Submit')
+        action = urllib.parse.urljoin(self.base, form.get('action'))
+        time.sleep(1.2)
+        r = self.session.post(action, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'posting submit POST {url} returned HTTP {r.status_code}')
+        return r
+
+    def web_remove_attachment(self, forum_id, post_id):
+        url = f'posting.php?mode=edit&f={forum_id}&p={post_id}'
+        r = self.session.get(self.base + url)
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = self.find_posting_form(soup)
+        if form is None:
+            raise TestFailure(f'phpBB edit form not found at {url} ({self.posting_page_summary(r.text)})')
+        delete_button = self.web_posting_button(form, 'delete_file')
+        if delete_button is None or not delete_button.get('name'):
+            raise TestFailure('phpBB edit form has no delete_file button')
+        action = urllib.parse.urljoin(self.base, form.get('action'))
+        data = self.form_fields(form)
+        data[delete_button['name']] = delete_button.get('value', 'Delete File')
+        time.sleep(1.2)
+        r = self.session.post(action, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'posting delete_file POST returned HTTP {r.status_code}')
+        soup = BeautifulSoup(r.text, 'lxml')
+        form = self.find_posting_form(soup)
+        if form is None:
+            raise TestFailure('phpBB edit form not found after delete_file: ' +
+                              self.posting_page_summary(r.text))
+        if form.find('input', {'name': re.compile(r'^attachment_data\[[0-9]+\]\[attach_id\]$')}) is not None:
+            raise TestFailure('delete_file did not remove attachment from edit form')
+        data = self.form_fields(form)
+        submit = self.web_posting_button(form, 'post')
+        if submit is None or not submit.get('name'):
+            submit = form.find('input', {'type': 'submit'})
+        if submit is not None and submit.get('name'):
+            data[submit['name']] = submit.get('value', 'Submit')
+        action = urllib.parse.urljoin(self.base, form.get('action'))
+        time.sleep(1.2)
+        r = self.session.post(action, data=data, allow_redirects=True)
+        if r.status_code != 200:
+            raise TestFailure(f'posting edit submit POST returned HTTP {r.status_code}')
         return r
 
     # ---------- fixtures / assertions ----------
@@ -569,6 +667,83 @@ innd_max_article 65536
             row[key] = int(row[key])
         return row
 
+    def test_attachment_flow(self, forum_id):
+        c = self.checks
+        subject = 'MCP Web Attachment Topic'
+        message = 'web attachment body'
+        filename = 'lbbs attach.png'
+        content = bytes.fromhex(
+            '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+            '0000000d4944415478da6364f8cff01f00040101ffef0e42ec0000000049454e44ae426082')
+        c.eq(len(content), 70, 'attachment fixture size')
+
+        self.web_post_with_attachment(forum_id, subject, message, filename, content)
+        topics = self.query(
+            f"SELECT topic_id, topic_first_post_id, topic_attachment FROM phpbb_topics "
+            f"WHERE forum_id={int(forum_id)} AND topic_title='{subject}'")
+        c.eq(len(topics), 1, 'posting.php upload creates one new topic')
+        topic_id = int(topics[0]['topic_id'])
+        post_id = int(topics[0]['topic_first_post_id'])
+        c.eq(int(topics[0]['topic_attachment']), 1, 'uploaded topic has topic_attachment=1')
+        post = self.query(
+            f"SELECT post_attachment FROM phpbb_posts WHERE post_id={post_id}")
+        c.eq(int(post[0]['post_attachment']), 1, 'uploaded post has post_attachment=1')
+
+        att = self.query(
+            f"SELECT attach_id, post_msg_id, topic_id, in_message, is_orphan, "
+            f"physical_filename, real_filename, filesize FROM phpbb_attachments "
+            f"WHERE post_msg_id={post_id}")
+        c.eq(len(att), 1, 'uploaded post has one attachment row')
+        att_id = int(att[0]['attach_id'])
+        c.eq(int(att[0]['in_message']), 0, 'uploaded attachment is not a message attachment')
+        c.eq(int(att[0]['is_orphan']), 0, 'uploaded attachment is linked to the post')
+        c.eq(int(att[0]['topic_id']), topic_id, 'uploaded attachment has topic_id')
+        real_filename = str(att[0]['real_filename']).replace('\\', '/').split('/')[-1]
+        filesize = int(att[0]['filesize'])
+        upload_path = self.query(
+            "SELECT config_value FROM phpbb_config WHERE config_name='upload_path'")[0]['config_value']
+        physical_name = str(att[0]['physical_filename'])
+        physical_path = os.path.join(self.phpbb_root, upload_path, physical_name)
+        c.check(os.path.isfile(physical_path), 'uploaded physical attachment file exists')
+
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=post_id, thread_id=topic_id,
+                                 attachment_count=1, attach_1_id=att_id,
+                                 attach_1_filename=real_filename, attach_1_size=filesize),
+                'upload change emits attachment metadata')
+
+        end, _ = self.worker_call({
+            'action': 'edit', 'uid': self.args.admin_id, 'post_id': post_id,
+            'subject': subject, 'message': message + ' worker edited',
+            'client_ip': '127.0.0.1'})
+        c.eq(int(end['post_id']), post_id, 'worker edit returns post_id')
+        post = self.query(f"SELECT post_attachment FROM phpbb_posts WHERE post_id={post_id}")
+        c.eq(int(post[0]['post_attachment']), 1, 'worker edit preserves post_attachment=1')
+        att = self.query(f"SELECT attach_id FROM phpbb_attachments WHERE post_msg_id={post_id}")
+        c.eq([int(r['attach_id']) for r in att], [att_id], 'worker edit preserves attachment row')
+        c.check(os.path.isfile(physical_path), 'worker edit keeps physical attachment file')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=post_id, thread_id=topic_id,
+                                 attachment_count=1, attach_1_id=att_id,
+                                 attach_1_filename=real_filename, attach_1_size=filesize),
+                'worker edit change still emits existing attachment metadata')
+
+        self.web_remove_attachment(forum_id, post_id)
+        att = self.query(f"SELECT attach_id FROM phpbb_attachments WHERE post_msg_id={post_id}")
+        c.eq(len(att), 0, 'delete_file removes attachment row')
+        post = self.query(f"SELECT post_attachment FROM phpbb_posts WHERE post_id={post_id}")
+        c.eq(int(post[0]['post_attachment']), 0, 'delete_file resync clears post_attachment')
+        topic = self.query(f"SELECT topic_attachment FROM phpbb_topics WHERE topic_id={topic_id}")
+        c.eq(int(topic[0]['topic_attachment']), 0, 'delete_file resync clears topic_attachment')
+        c.check(not os.path.exists(physical_path), 'delete_file removes physical attachment file')
+        arts, _ = self.drain_changes()
+        c.check(self.has_article(arts, article_id=post_id, thread_id=topic_id,
+                                 attachment_count=0),
+                'attachment delete change emits attachment_count=0')
+        c.check(all(a.get('attach_1_id') is None for a in arts
+                    if a.get('article_id') == post_id and a.get('entity') == 'post'),
+                'attachment delete change omits removed attachment fields')
+
     @staticmethod
     def has_article(articles, **conds):
         for a in articles:
@@ -585,7 +760,8 @@ innd_max_article 65536
             "SELECT (SELECT COALESCE(MAX(post_id),0) FROM phpbb_posts) AS post_id, "
             "(SELECT COALESCE(MAX(topic_id),0) FROM phpbb_topics) AS topic_id, "
             "(SELECT COALESCE(MAX(forum_id),0) FROM phpbb_forums) AS forum_id, "
-            "(SELECT COALESCE(MAX(change_id),0) FROM phpbb_lbbs_change_log) AS change_id"
+            "(SELECT COALESCE(MAX(change_id),0) FROM phpbb_lbbs_change_log) AS change_id, "
+            "(SELECT COALESCE(MAX(attach_id),0) FROM phpbb_attachments) AS attach_id"
         )[0]
         self.baseline = {k: int(v) for k, v in self.baseline.items()}
 
@@ -601,7 +777,7 @@ innd_max_article 65536
         self.baseline['config_values'] = {
             r['config_name']: r['config_value'] for r in self.query(
                 "SELECT config_name, config_value FROM phpbb_config "
-                "WHERE config_name IN ('num_posts', 'num_topics')")
+                "WHERE config_name IN ('num_posts', 'num_topics', 'num_files', 'upload_dir_size')")
         }
         user_posts = self.query(
             f"SELECT user_posts FROM phpbb_users WHERE user_id={self.args.admin_id}")
@@ -664,6 +840,9 @@ innd_max_article 65536
         c.check(self.has_article(arts, article_id=web_post_id, thread_id=web_topic_id,
                                  entity='post', action='upsert'),
                 'posting.php edit fires submit_post change')
+
+        # 0b. Real web attachment upload, worker edit preservation, and delete hook.
+        self.test_attachment_flow(self.args.forum_id)
 
         # 1. lock / unlock through quickmod.
         self.quickmod(self.args.forum_id, [lock_topic['id']], 'lock')

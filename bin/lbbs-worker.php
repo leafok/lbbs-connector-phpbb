@@ -28,6 +28,7 @@ ini_set('log_errors', '1');
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 
 const LBBS_WORKER_VERSION = '0.1.0';
+const LBBS_MAX_ATTACHMENTS = 64;
 
 class LBBSWorkerFailure extends RuntimeException
 {
@@ -236,7 +237,7 @@ function lbbs_rollback_transaction()
 function lbbs_article_row_sql($where, $order_limit)
 {
 	return 'SELECT p.post_id, p.topic_id, p.forum_id, p.poster_id, p.post_username, p.post_subject, p.post_text, '
-		. 'p.post_time, p.poster_ip, p.post_edit_time, p.post_edit_count, p.post_visibility, p.bbcode_uid, '
+		. 'p.post_time, p.poster_ip, p.post_edit_time, p.post_edit_count, p.post_visibility, p.post_attachment, p.bbcode_uid, '
 		. 'p.bbcode_bitfield, p.enable_bbcode, p.enable_smilies, p.enable_magic_url, p.enable_sig, '
 		. 't.topic_title, t.topic_status, t.topic_type, t.topic_visibility, t.topic_first_post_id, '
 		. '(SELECT MIN(CASE WHEN p2.post_visibility <> ' . ITEM_APPROVED . ' THEN p2.post_id END) FROM ' . POSTS_TABLE . ' p2 WHERE p2.topic_id = p.topic_id) AS topic_min_hidden_post_id, '
@@ -251,6 +252,64 @@ function lbbs_revision($row)
 {
 	return (int) $row['post_edit_time'] . ':' . (int) $row['post_edit_count'] . ':'
 		. md5((string) $row['post_subject'] . "\n" . (string) $row['post_text']);
+}
+
+function lbbs_fetch_post_attachments($row)
+{
+	global $db;
+
+	if (empty($row['post_attachment']))
+	{
+		return array();
+	}
+
+	$sql = 'SELECT attach_id, real_filename, filesize FROM ' . ATTACHMENTS_TABLE
+		. ' WHERE post_msg_id = ' . (int) $row['post_id']
+		. ' AND in_message = 0 AND is_orphan = 0'
+		. ' ORDER BY attach_id ASC'
+		. ' LIMIT ' . LBBS_MAX_ATTACHMENTS;
+	$result = $db->sql_query($sql);
+	$attachments = array();
+	if ($result)
+	{
+		while ($att = $db->sql_fetchrow($result))
+		{
+			$attachments[] = array(
+				'id'       => (int) $att['attach_id'],
+				'filename' => utf8_basename((string) $att['real_filename']),
+				'size'     => (int) $att['filesize'],
+			);
+		}
+		$db->sql_freeresult($result);
+	}
+
+	return $attachments;
+}
+
+function lbbs_fetch_post_attachment_data($post_id)
+{
+	global $db;
+
+	$sql = 'SELECT attach_id, attach_comment FROM ' . ATTACHMENTS_TABLE
+		. ' WHERE post_msg_id = ' . (int) $post_id
+		. ' AND in_message = 0 AND is_orphan = 0'
+		. ' ORDER BY attach_id ASC';
+	$result = $db->sql_query($sql);
+	$attachment_data = array();
+	if ($result)
+	{
+		while ($att = $db->sql_fetchrow($result))
+		{
+			$attachment_data[] = array(
+				'attach_id'      => (int) $att['attach_id'],
+				'is_orphan'      => 0,
+				'attach_comment' => (string) $att['attach_comment'],
+			);
+		}
+		$db->sql_freeresult($result);
+	}
+
+	return $attachment_data;
 }
 
 function lbbs_emit_article($row, $extra = array())
@@ -287,6 +346,18 @@ function lbbs_emit_article($row, $extra = array())
 	$title = ($row['post_subject'] !== '' && $row['post_subject'] !== null) ? $row['post_subject'] : $row['topic_title'];
 	$author = ($row['username'] !== null && $row['username'] !== '') ? $row['username'] : (($row['post_username'] !== '' && $row['post_username'] !== null) ? $row['post_username'] : 'Guest');
 
+	$attachments = lbbs_fetch_post_attachments($row);
+	$attachment_fields = array(
+		'attachment_count' => count($attachments),
+	);
+	foreach ($attachments as $index => $att)
+	{
+		$n = $index + 1;
+		$attachment_fields['attach_' . $n . '_id'] = $att['id'];
+		$attachment_fields['attach_' . $n . '_filename'] = $att['filename'];
+		$attachment_fields['attach_' . $n . '_size'] = $att['size'];
+	}
+
 	$out = array_merge(array(
 		'type'            => 'article',
 		'article_id'      => (int) $row['post_id'],
@@ -303,6 +374,7 @@ function lbbs_emit_article($row, $extra = array())
 		'lock'            => ((int) $row['topic_status'] === ITEM_LOCKED) ? 1 : 0,
 		'ontop'           => $ontop,
 		'transship'       => 0,
+	), $attachment_fields, array(
 		'content'         => (string) $row['post_text'],
 		'bbcode_uid'      => (string) $row['bbcode_uid'],
 		'post_visibility' => (int) $row['post_visibility'],
@@ -646,7 +718,7 @@ function lbbs_edit_post($req)
 		'bbcode_bitfield'      => (string) $message_parser->bbcode_bitfield,
 		'bbcode_uid'           => (string) $message_parser->bbcode_uid,
 		'message'              => (string) $message_parser->message,
-		'attachment_data'      => array(),
+		'attachment_data'      => lbbs_fetch_post_attachment_data($post_id),
 		'filename_data'        => array(),
 		'topic_status'         => (int) $topic['topic_status'],
 		'topic_visibility'     => (int) $topic['topic_visibility'],
@@ -1039,6 +1111,14 @@ while (($raw = fgets(STDIN)) !== false)
 				'phpbb_version'  => PHPBB_VERSION,
 				'table_prefix'   => $lbbs_table_prefix,
 				'tables'         => $tables,
+			));
+			break;
+
+		case 'board_url':
+			lbbs_emit(array(
+				'type'      => 'end',
+				'ok'        => true,
+				'board_url' => generate_board_url(),
 			));
 			break;
 
