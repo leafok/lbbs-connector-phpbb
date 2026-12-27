@@ -88,7 +88,7 @@ function lbbs_normalize_ip($ip)
 
 function lbbs_bootstrap($root)
 {
-	global $phpbb_root_path, $phpEx, $phpbb_container, $user, $auth, $db, $config, $request,
+	global $phpbb_root_path, $phpEx, $phpbb_container, $cache, $user, $auth, $db, $config, $request,
 		$language, $phpbb_log, $phpbb_dispatcher, $phpbb_class_loader, $phpbb_class_loader_ext,
 		$lbbs_table_prefix, $table_prefix;
 
@@ -132,6 +132,14 @@ function lbbs_bootstrap($root)
 	$phpbb_container->get('request')->enable_super_globals();
 	require($phpbb_root_path . 'includes/compatibility_globals.' . $phpEx);
 	register_compatibility_globals();
+
+	// CLI workers may run as another user and cannot write phpBB's file cache;
+	// a failed cache write in sql_save() would return an already-freed result.
+	if ($cache->get_driver() instanceof \phpbb\cache\driver\file
+		&& !is_writable($phpbb_root_path . 'cache/' . PHPBB_ENVIRONMENT . '/'))
+	{
+		$cache->set_driver(new \phpbb\cache\driver\dummy());
+	}
 
 	$config = $phpbb_container->get('config');
 	$language = $phpbb_container->get('language');
