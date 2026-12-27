@@ -93,6 +93,10 @@ Request (stdin): one JSON object per line, e.g.
 {"action":"fetch","post_id":4}
 {"action":"edit","uid":84,"post_id":4,"subject":"","message":"Edited","reply_note":0,"client_ip":"198.51.100.9"}
 {"action":"delete","uid":84,"post_id":4,"reason":"","client_ip":"198.51.100.9"}
+{"action":"view_log","uid":84}
+{"action":"view_log_save","uid":84,"aids":[4,5]}
+{"action":"favorite_load","uid":84}
+{"action":"favorite_save","uid":84,"adds":[4],"removes":[7]}
 ```
 
 Response (stdout): one flat JSON object per line; records first, then an end line:
@@ -122,6 +126,10 @@ Actions:
 | `fetch` | return a post's current subject, raw `message`, revision and author `reply_note` watch state for editing |
 | `edit` | edit a post through `submit_post('edit')` as `uid`, honoring phpBB edit permissions/locks |
 | `delete` | soft-delete a post/topic through `delete_post()` as `uid`, honoring phpBB delete permissions |
+| `view_log` | posts marked read for `uid` through `topics_track` (`post_time <= mark_time`), ordered by `post_id` |
+| `view_log_save` | mark posts read for `uid`: insert/update `topics_track` and `forums_track` `mark_time` monotonically, merging per topic/forum |
+| `favorite_load` | bookmarked topics for `uid` as `{"type":"favorite","aid":<topic_first_post_id>}` lines, ordered by root AID |
+| `favorite_save` | add/remove phpBB `bookmarks` rows for `uid`; changed AIDs resolve to topics through `posts.topic_id`, removals run before additions |
 
 Notes:
 
@@ -154,6 +162,8 @@ Notes:
   (`in_message=1`) are ignored. LBBS builds attachment download links from the
   board URL returned by `board_url` plus
   `/download/file.php?id=<attach_id>`; the worker does not proxy downloads.
+- View tracking uses phpBB's own tables: `view_log` returns `{"type":"view","aid":<post_id>}` lines for posts whose `post_time <= topics_track.mark_time`; `view_log_save` resolves each AID to its current `topic_id` and `forum_id`, takes the maximum `post_time`, and only inserts rows or advances existing `mark_time` values (never decreases them). `topics_track.forum_id` is refreshed to the topic's current forum.
+- Topic favorites use phpBB's `bookmarks` table: `favorite_load` joins bookmarks to topics and returns each topic's current `topic_first_post_id` as the favorite AID. A topic reroot does not rewrite bookmark rows; loading follows the new root while stale old-root AIDs are left to the user. `favorite_save` resolves changed AIDs through `posts.topic_id`, deletes matching bookmark rows, and inserts missing rows with `INSERT IGNORE`; duplicate adds are idempotent and removals run before adds when one request touches the same topic both ways.
 - First-post changes use a `topic / reroot` change action: the old root is detached
   as its own hidden chain and all other articles stay in the new root chain; moved
   single posts are detached/reparented (split/merge posts); LBBS core also provides
@@ -181,10 +191,13 @@ password for the admin account and restores the original hash in `finally`,
 creates a temporary forum/topics through the worker, drives real MCP actions
 (lock/unlock, sticky/normal, move, split, merge posts, merge topics, fork,
 delete/restore topic, delete/restore individual posts and delete/restore the
-first post) through `mcp.php`, and verifies the DB state and the worker change
-stream. When `<lbbs-root>/src/bbsd` exists it also starts a temporary LBBS
+first post) through `mcp.php`, uploads and deletes a real post attachment through
+`posting.php`, exercises worker `favorite_load`/`favorite_save` against
+`phpbb_bookmarks` including a topic reroot, and verifies the DB state and the
+worker change stream. When `<lbbs-root>/src/bbsd` exists it also starts a temporary LBBS
 runtime and checks that the loader applies reroot/merge and produces no errors.
-It then removes the test rows, change-log rows and temporary forum. It requires
+It then removes the test rows, attachment files, change-log rows and temporary
+forum. It requires
 `requests` and `beautifulsoup4`. If an `install/` directory exists it is
 temporarily renamed during the test and restored afterwards. Use `--skip-bbsd`
 to skip the loader runtime part or `--lbbs-root`/`--bbsd` to point at a build.

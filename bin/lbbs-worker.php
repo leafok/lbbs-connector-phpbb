@@ -1110,6 +1110,303 @@ function lbbs_online_delete($req)
 	lbbs_emit(array('type' => 'end', 'ok' => true));
 }
 
+function lbbs_view_log_load($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$sql = 'SELECT p.post_id FROM ' . TOPICS_TRACK_TABLE . ' tt '
+		. 'INNER JOIN ' . POSTS_TABLE . ' p ON p.topic_id = tt.topic_id '
+		. 'WHERE tt.user_id = ' . $uid . ' AND p.post_time <= tt.mark_time '
+		. 'ORDER BY p.post_id';
+	$result = $db->sql_query($sql);
+	$count = 0;
+	while ($row = $db->sql_fetchrow($result))
+	{
+		lbbs_emit(array(
+			'type' => 'view',
+			'aid'  => (int) $row['post_id'],
+		));
+		$count++;
+	}
+	$db->sql_freeresult($result);
+	lbbs_emit(array('type' => 'end', 'ok' => true, 'count' => $count));
+}
+
+function lbbs_view_log_save($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$raw_aids = $req['aids'] ?? array();
+	if (!is_array($raw_aids))
+	{
+		lbbs_fail('invalid_request', 'aids must be an array');
+	}
+	$aids = array();
+	foreach ($raw_aids as $raw_aid)
+	{
+		$aid = (int) $raw_aid;
+		if ($aid > 0)
+		{
+			$aids[$aid] = $aid;
+		}
+	}
+	if (empty($aids))
+	{
+		lbbs_emit(array('type' => 'end', 'ok' => true));
+		return;
+	}
+
+	$sql = 'SELECT p.post_id, p.topic_id, p.post_time, t.forum_id '
+		. 'FROM ' . POSTS_TABLE . ' p '
+		. 'INNER JOIN ' . TOPICS_TABLE . ' t ON t.topic_id = p.topic_id '
+		. 'WHERE p.post_id IN (' . implode(',', $aids) . ')';
+	$result = $db->sql_query($sql);
+	$topic_marks = array();
+	$forum_marks = array();
+	while ($row = $db->sql_fetchrow($result))
+	{
+		$topic_id = (int) $row['topic_id'];
+		$forum_id = (int) $row['forum_id'];
+		$post_time = (int) $row['post_time'];
+		if (!isset($topic_marks[$topic_id]) || $post_time > $topic_marks[$topic_id]['mark_time'])
+		{
+			$topic_marks[$topic_id] = array(
+				'forum_id'  => $forum_id,
+				'mark_time' => $post_time,
+			);
+		}
+		if (!isset($forum_marks[$forum_id]) || $post_time > $forum_marks[$forum_id])
+		{
+			$forum_marks[$forum_id] = $post_time;
+		}
+	}
+	$db->sql_freeresult($result);
+	if (empty($topic_marks))
+	{
+		lbbs_emit(array('type' => 'end', 'ok' => true));
+		return;
+	}
+
+	$db->sql_transaction('begin');
+
+	$existing_topics = array();
+	$sql = 'SELECT topic_id, mark_time FROM ' . TOPICS_TRACK_TABLE
+		. ' WHERE user_id = ' . $uid
+		. ' AND ' . $db->sql_in_set('topic_id', array_keys($topic_marks));
+	$result = $db->sql_query($sql);
+	while ($row = $db->sql_fetchrow($result))
+	{
+		$existing_topics[(int) $row['topic_id']] = (int) $row['mark_time'];
+	}
+	$db->sql_freeresult($result);
+
+	$new_topics = array();
+	foreach ($topic_marks as $topic_id => $mark)
+	{
+		if (isset($existing_topics[$topic_id]))
+		{
+			if ($mark['mark_time'] > $existing_topics[$topic_id])
+			{
+				$sql = 'UPDATE ' . TOPICS_TRACK_TABLE
+					. ' SET mark_time = ' . $mark['mark_time']
+					. ', forum_id = ' . $mark['forum_id']
+					. ' WHERE user_id = ' . $uid . ' AND topic_id = ' . (int) $topic_id
+					. ' AND mark_time < ' . $mark['mark_time'];
+				$db->sql_query($sql);
+			}
+		}
+		else
+		{
+			$new_topics[] = array(
+				'user_id'   => $uid,
+				'topic_id'  => (int) $topic_id,
+				'forum_id'  => $mark['forum_id'],
+				'mark_time' => $mark['mark_time'],
+			);
+		}
+	}
+	if (!empty($new_topics))
+	{
+		$db->sql_multi_insert(TOPICS_TRACK_TABLE, $new_topics);
+	}
+
+	$existing_forums = array();
+	$sql = 'SELECT forum_id, mark_time FROM ' . FORUMS_TRACK_TABLE
+		. ' WHERE user_id = ' . $uid
+		. ' AND ' . $db->sql_in_set('forum_id', array_keys($forum_marks));
+	$result = $db->sql_query($sql);
+	while ($row = $db->sql_fetchrow($result))
+	{
+		$existing_forums[(int) $row['forum_id']] = (int) $row['mark_time'];
+	}
+	$db->sql_freeresult($result);
+
+	$new_forums = array();
+	foreach ($forum_marks as $forum_id => $mark_time)
+	{
+		if (isset($existing_forums[$forum_id]))
+		{
+			if ($mark_time > $existing_forums[$forum_id])
+			{
+				$sql = 'UPDATE ' . FORUMS_TRACK_TABLE
+					. ' SET mark_time = ' . $mark_time
+					. ' WHERE user_id = ' . $uid . ' AND forum_id = ' . (int) $forum_id
+					. ' AND mark_time < ' . $mark_time;
+				$db->sql_query($sql);
+			}
+		}
+		else
+		{
+			$new_forums[] = array(
+				'user_id'   => $uid,
+				'forum_id'  => (int) $forum_id,
+				'mark_time' => $mark_time,
+			);
+		}
+	}
+	if (!empty($new_forums))
+	{
+		$db->sql_multi_insert(FORUMS_TRACK_TABLE, $new_forums);
+	}
+
+	$db->sql_transaction('commit');
+	lbbs_emit(array('type' => 'end', 'ok' => true));
+}
+
+function lbbs_favorite_load($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$sql = 'SELECT DISTINCT t.topic_first_post_id AS aid FROM ' . BOOKMARKS_TABLE . ' b '
+		. 'INNER JOIN ' . TOPICS_TABLE . ' t ON t.topic_id = b.topic_id '
+		. 'WHERE b.user_id = ' . $uid . ' AND t.topic_first_post_id > 0 '
+		. 'ORDER BY t.topic_first_post_id';
+	$result = $db->sql_query($sql);
+	$count = 0;
+	while ($row = $db->sql_fetchrow($result))
+	{
+		lbbs_emit(array(
+			'type' => 'favorite',
+			'aid'  => (int) $row['aid'],
+		));
+		$count++;
+	}
+	$db->sql_freeresult($result);
+	lbbs_emit(array('type' => 'end', 'ok' => true, 'count' => $count));
+}
+
+function lbbs_favorite_save($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$raw_adds = $req['adds'] ?? array();
+	$raw_removes = $req['removes'] ?? array();
+	if (!is_array($raw_adds) || !is_array($raw_removes))
+	{
+		lbbs_fail('invalid_request', 'adds and removes must be arrays');
+	}
+	$aids = array();
+	foreach ($raw_adds as $raw_aid)
+	{
+		$aid = (int) $raw_aid;
+		if ($aid > 0)
+		{
+			$aids[$aid] = $aid;
+		}
+	}
+	foreach ($raw_removes as $raw_aid)
+	{
+		$aid = (int) $raw_aid;
+		if ($aid > 0)
+		{
+			$aids[$aid] = $aid;
+		}
+	}
+	if (empty($aids))
+	{
+		lbbs_emit(array('type' => 'end', 'ok' => true));
+		return;
+	}
+
+	$sql = 'SELECT p.post_id, p.topic_id FROM ' . POSTS_TABLE . ' p '
+		. 'INNER JOIN ' . TOPICS_TABLE . ' t ON t.topic_id = p.topic_id '
+		. 'WHERE ' . $db->sql_in_set('p.post_id', array_keys($aids));
+	$result = $db->sql_query($sql);
+	$aid_topics = array();
+	while ($row = $db->sql_fetchrow($result))
+	{
+		$aid_topics[(int) $row['post_id']] = (int) $row['topic_id'];
+	}
+	$db->sql_freeresult($result);
+
+	$add_topics = array();
+	foreach ($raw_adds as $raw_aid)
+	{
+		$aid = (int) $raw_aid;
+		if (isset($aid_topics[$aid]))
+		{
+			$add_topics[$aid_topics[$aid]] = $aid_topics[$aid];
+		}
+	}
+	$remove_topics = array();
+	foreach ($raw_removes as $raw_aid)
+	{
+		$aid = (int) $raw_aid;
+		if (isset($aid_topics[$aid]))
+		{
+			$remove_topics[$aid_topics[$aid]] = $aid_topics[$aid];
+		}
+	}
+
+	if (!empty($remove_topics) || !empty($add_topics))
+	{
+		$db->sql_transaction('begin');
+		if (!empty($remove_topics))
+		{
+			$sql = 'DELETE FROM ' . BOOKMARKS_TABLE
+				. ' WHERE user_id = ' . $uid
+				. ' AND ' . $db->sql_in_set('topic_id', array_values($remove_topics));
+			$db->sql_query($sql);
+		}
+		if (!empty($add_topics))
+		{
+			foreach (array_chunk(array_values($add_topics), 200) as $chunk)
+			{
+				$values = array();
+				foreach ($chunk as $topic_id)
+				{
+					$values[] = '(' . $uid . ', ' . (int) $topic_id . ')';
+				}
+				$sql = 'INSERT IGNORE INTO ' . BOOKMARKS_TABLE
+					. ' (user_id, topic_id) VALUES ' . implode(', ', $values);
+				$db->sql_query($sql);
+			}
+		}
+		$db->sql_transaction('commit');
+	}
+	lbbs_emit(array('type' => 'end', 'ok' => true));
+}
+
 $phpbb_root_path = getenv('LBBS_PHPBB_ROOT');
 if (!$phpbb_root_path)
 {
@@ -1519,6 +1816,22 @@ while (($raw = fgets(STDIN)) !== false)
 
 		case 'offline':
 			lbbs_online_delete($req);
+			break;
+
+		case 'view_log':
+			lbbs_view_log_load($req);
+			break;
+
+		case 'view_log_save':
+			lbbs_view_log_save($req);
+			break;
+
+		case 'favorite_load':
+			lbbs_favorite_load($req);
+			break;
+
+		case 'favorite_save':
+			lbbs_favorite_save($req);
 			break;
 
 		default:

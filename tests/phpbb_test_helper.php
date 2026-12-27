@@ -119,6 +119,23 @@ elseif ($command === 'create_forum')
 
 	echo json_encode(array('forum_id' => $forum_id, 'left_id' => $left_id, 'right_id' => $my_right_id)), "\n";
 }
+elseif ($command === 'clear_tracking')
+{
+	if (!isset($argv[5]))
+	{
+		fail('clear_tracking requires uid, min_topic_id, min_forum_id');
+	}
+	$uid = (int) $argv[3];
+	$min_topic_id = (int) $argv[4];
+	$min_forum_id = (int) $argv[5];
+	$pdo->beginTransaction();
+	$stmt = $pdo->prepare("DELETE FROM {$prefix}topics_track WHERE user_id = ? AND topic_id > ?");
+	$stmt->execute(array($uid, $min_topic_id));
+	$stmt = $pdo->prepare("DELETE FROM {$prefix}forums_track WHERE user_id = ? AND forum_id > ?");
+	$stmt->execute(array($uid, $min_forum_id));
+	$pdo->commit();
+	echo "ok\n";
+}
 elseif ($command === 'query')
 {
 	$sql = trim(read_stdin());
@@ -172,7 +189,10 @@ elseif ($command === 'cleanup')
 
 	$pdo->beginTransaction();
 	$pdo->exec("DELETE FROM {$prefix}attachments WHERE " . implode(' OR ', $attach_where));
+	$pdo->exec("DELETE FROM {$prefix}bookmarks WHERE topic_id > $topic_id");
 	$pdo->exec("DELETE FROM {$prefix}topics_watch WHERE topic_id > $topic_id");
+	$pdo->exec("DELETE FROM {$prefix}topics_track WHERE topic_id > $topic_id");
+	$pdo->exec("DELETE FROM {$prefix}forums_track WHERE forum_id > $forum_id");
 	$pdo->exec("DELETE FROM {$prefix}posts WHERE post_id > $post_id");
 	$pdo->exec("DELETE FROM {$prefix}topics WHERE topic_id > $topic_id");
 	$pdo->exec("DELETE FROM {$prefix}acl_groups WHERE forum_id > $forum_id");

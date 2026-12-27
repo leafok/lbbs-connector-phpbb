@@ -679,6 +679,182 @@ innd_max_article 65536
             f"WHERE topic_id={int(topic_id)} AND user_id={int(user_id)}")
         return int(rows[0]['c'])
 
+    def favorite_aids(self, uid):
+        _end, records = self.worker_call({'action': 'favorite_load', 'uid': int(uid)})
+        return {int(r['aid']) for r in records if r.get('type') == 'favorite'}
+
+    def bookmark_count(self, uid, topic_id):
+        rows = self.query(
+            f"SELECT COUNT(*) AS c FROM phpbb_bookmarks "
+            f"WHERE user_id={int(uid)} AND topic_id={int(topic_id)}")
+        return int(rows[0]['c'])
+
+    def test_favorite_flow(self, forum_id):
+        c = self.checks
+        uid = self.args.admin_id
+        topic_a = self.make_topic('MCP Favorite A', 2, forum_id)
+        topic_b = self.make_topic('MCP Favorite B', 0, forum_id)
+        root_a = topic_a['posts'][0]
+        reply_a = topic_a['posts'][-1]
+        root_b = topic_b['posts'][0]
+
+        reads = self.favorite_aids(uid)
+        c.check(root_a not in reads and root_b not in reads,
+                'favorite_load starts without fixture topics')
+
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [root_a, root_b], 'removes': []})
+        c.eq(self.bookmark_count(uid, topic_a['id']), 1,
+             'favorite_save inserts one bookmark per topic')
+        c.eq(self.bookmark_count(uid, topic_b['id']), 1,
+             'favorite_save inserts second bookmark')
+        reads = self.favorite_aids(uid)
+        c.check(root_a in reads and root_b in reads,
+                'favorite_load returns bookmarked root AIDs')
+        c.check(reply_a not in reads,
+                'favorite_load returns root AID rather than a reply AID')
+
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [root_a, root_a], 'removes': []})
+        c.eq(self.bookmark_count(uid, topic_a['id']), 1,
+             'duplicate favorite add does not duplicate bookmark')
+
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [], 'removes': [root_a]})
+        c.eq(self.bookmark_count(uid, topic_a['id']), 0,
+             'favorite_save removes bookmark A')
+        c.eq(self.bookmark_count(uid, topic_b['id']), 1,
+             'favorite_save leaves untouched bookmark B')
+        reads = self.favorite_aids(uid)
+        c.check(root_a not in reads and root_b in reads,
+                'favorite_load reflects removal')
+
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [root_a], 'removes': [root_b]})
+        c.eq(self.bookmark_count(uid, topic_a['id']), 1,
+             'favorite_save adds A in the same request')
+        c.eq(self.bookmark_count(uid, topic_b['id']), 0,
+             'favorite_save removes B in the same request')
+
+        topic_c = self.make_topic('MCP Favorite Reroot', 1, forum_id)
+        root_c = topic_c['posts'][0]
+        reply_c = topic_c['posts'][1]
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [root_c], 'removes': []})
+        c.eq(self.bookmark_count(uid, topic_c['id']), 1,
+             'favorite_save bookmarks reroot fixture topic')
+        c.check(root_c in self.favorite_aids(uid),
+                'reroot fixture starts at original root')
+
+        self.topic_quickmod(forum_id, topic_c['id'], [root_c], 'delete_post')
+        c.eq(self.topic_row(topic_c['id'])['topic_first_post_id'], reply_c,
+             'favorite reroot fixture promotes reply as first post')
+        c.eq(self.bookmark_count(uid, topic_c['id']), 1,
+             'topic reroot does not actively rewrite bookmark rows')
+        reads = self.favorite_aids(uid)
+        c.check(reply_c in reads and root_c not in reads,
+                'favorite_load returns current topic root after reroot')
+
+        self.worker_call({'action': 'favorite_save', 'uid': uid,
+                          'adds': [], 'removes': [reply_c]})
+        c.eq(self.bookmark_count(uid, topic_c['id']), 0,
+             'favorite_save removes bookmark via current root AID')
+
+    def view_log_aids(self, uid):
+        _end, records = self.worker_call({'action': 'view_log', 'uid': int(uid)})
+        return {int(r['aid']) for r in records if r.get('type') == 'view'}
+
+    def test_view_log_flow(self, forum_id):
+        c = self.checks
+        uid = self.args.admin_id
+        second_forum_id = int(json.loads(
+            self.php_helper('create_forum', 'MCP View Log Forum 2', self.args.forum_id))['forum_id'])
+        self.purge_cache()
+
+        topic_a = self.make_topic('MCP View Log A', 0, forum_id)
+        time.sleep(1.1)
+        topic_b = self.make_topic('MCP View Log B', 0, second_forum_id)
+        time.sleep(1.1)
+        end, _ = self.worker_call({
+            'action': 'reply', 'uid': uid, 'topic_id': topic_a['id'],
+            'subject': '', 'message': 'view log reply 1', 'client_ip': '127.0.0.1'})
+        reply_a1 = int(end['post_id'])
+        time.sleep(1.1)
+        end, _ = self.worker_call({
+            'action': 'reply', 'uid': uid, 'topic_id': topic_a['id'],
+            'subject': '', 'message': 'view log reply 2', 'client_ip': '127.0.0.1'})
+        reply_a2 = int(end['post_id'])
+
+        root_a = topic_a['posts'][0]
+        root_b = topic_b['posts'][0]
+        self.php_helper('clear_tracking', uid,
+                        self.baseline['topic_id'], self.baseline['forum_id'])
+        post_ids = [root_a, root_b, reply_a1, reply_a2]
+        rows = self.query(
+            "SELECT post_id, post_time FROM phpbb_posts WHERE post_id IN "
+            f"({','.join(str(p) for p in post_ids)})")
+        post_time = {int(r['post_id']): int(r['post_time']) for r in rows}
+        c.check(post_time[root_a] < post_time[root_b] < post_time[reply_a1] < post_time[reply_a2],
+                'view log fixture posts have increasing timestamps')
+
+        def topic_mark(topic_id):
+            rows = self.query(
+                f"SELECT forum_id, mark_time FROM phpbb_topics_track "
+                f"WHERE user_id={uid} AND topic_id={int(topic_id)}")
+            return (int(rows[0]['forum_id']), int(rows[0]['mark_time'])) if rows else None
+
+        def forum_mark(fid):
+            rows = self.query(
+                f"SELECT mark_time FROM phpbb_forums_track "
+                f"WHERE user_id={uid} AND forum_id={int(fid)}")
+            return int(rows[0]['mark_time']) if rows else None
+
+        c.eq(topic_mark(topic_a['id']), None, 'view log starts without topic A track row')
+        c.eq(topic_mark(topic_b['id']), None, 'view log starts without topic B track row')
+
+        self.worker_call({'action': 'view_log_save', 'uid': uid, 'aids': [root_a]})
+        c.eq(topic_mark(topic_a['id']), (forum_id, post_time[root_a]),
+             'view_log_save inserts topic A mark_time')
+        c.eq(topic_mark(topic_b['id']), None, 'view_log_save leaves untracked topic B alone')
+        c.eq(forum_mark(forum_id), post_time[root_a],
+             'view_log_save inserts forum 1 mark_time')
+        c.eq(forum_mark(second_forum_id), None,
+             'view_log_save leaves untracked forum 2 alone')
+        reads = self.view_log_aids(uid)
+        c.check(root_a in reads, 'view_log includes earlier root in tracked topic')
+        c.check(root_b not in reads, 'view_log excludes post from untracked topic')
+        c.check(reply_a1 not in reads and reply_a2 not in reads,
+                'view_log excludes later posts in tracked topic')
+
+        self.worker_call({'action': 'view_log_save', 'uid': uid, 'aids': [root_b, reply_a1]})
+        c.eq(topic_mark(topic_a['id']), (forum_id, post_time[reply_a1]),
+             'view_log_save advances topic A mark_time')
+        c.eq(topic_mark(topic_b['id']), (second_forum_id, post_time[root_b]),
+             'view_log_save inserts topic B mark_time')
+        c.eq(forum_mark(forum_id), post_time[reply_a1],
+             'view_log_save advances forum 1 mark_time')
+        c.eq(forum_mark(second_forum_id), post_time[root_b],
+             'view_log_save merges a second forum mark_time in one request')
+        reads = self.view_log_aids(uid)
+        c.check(root_a in reads and root_b in reads and reply_a1 in reads,
+                'view_log includes posts at or before each topic mark_time')
+        c.check(reply_a2 not in reads,
+                'view_log excludes post later than topic mark_time')
+
+        self.worker_call({'action': 'view_log_save', 'uid': uid, 'aids': [root_a]})
+        c.eq(topic_mark(topic_a['id']), (forum_id, post_time[reply_a1]),
+             'view_log_save never decreases topic mark_time')
+        c.eq(forum_mark(forum_id), post_time[reply_a1],
+             'view_log_save never decreases forum mark_time')
+
+        self.worker_call({'action': 'view_log_save', 'uid': uid, 'aids': [reply_a2]})
+        c.eq(topic_mark(topic_a['id']), (forum_id, post_time[reply_a2]),
+             'view_log_save advances topic mark_time to latest viewed reply')
+        c.eq(forum_mark(forum_id), post_time[reply_a2],
+             'view_log_save advances forum mark_time to latest viewed reply')
+        reads = self.view_log_aids(uid)
+        c.check(reply_a2 in reads, 'view_log includes latest viewed post')
+
     def test_signature_notify_mapping(self, forum_id):
         c = self.checks
         end, _ = self.worker_call({
@@ -873,6 +1049,8 @@ innd_max_article 65536
         batch_topic = self.make_topic('MCP Batch Posts', 3, self.args.forum_id)
         backend_topic = self.make_topic('MCP Backend Client', 0, self.args.forum_id)
         self.test_signature_notify_mapping(self.args.forum_id)
+        self.test_view_log_flow(self.temp_forum_id)
+        self.test_favorite_flow(self.temp_forum_id)
         c = self.checks
         c.eq(self.post_enable_sig(backend_topic['posts'][0]), 0,
              'omitted sign_id maps to enable_sig=0')
@@ -1128,8 +1306,10 @@ innd_max_article 65536
                 f'phpBB topic reroot: new_root={first_reply_id}',
                 f'phpBB topic merge: aid={first_reply_id} into root={root_post_id}',
             ])
-            c.check('Loaded 2 phpBB forum section(s)' in log,
-                    'bbsd loaded both phpBB forum sections')
+            section_count = int(self.query(
+                "SELECT COUNT(*) AS cnt FROM phpbb_forums WHERE forum_type = 1")[0]['cnt'])
+            c.check(f'Loaded {section_count} phpBB forum section(s)' in log,
+                    'bbsd loaded all phpBB forum sections')
             err = ''
             if self.bbsd_error_log_path and os.path.exists(self.bbsd_error_log_path):
                 with open(self.bbsd_error_log_path, encoding='utf-8', errors='replace') as f:
