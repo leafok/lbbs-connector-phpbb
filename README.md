@@ -1,5 +1,7 @@
 # LBBS connector for phpBB
 
+Chinese version: [README.zh_CN.md](README.zh_CN.md)
+
 POC connector that lets an LBBS daemon use an existing phpBB 3.3.x board as its
 backend. The phpBB database stays the single source of truth.
 
@@ -8,7 +10,11 @@ backend. The phpBB database stays the single source of truth.
 - `ext/lbbs/connector/`: phpBB extension (GPL-2.0-only)
   - adds the `phpbb_lbbs_change_log` table;
   - listens to post/topic events (`submit_post_end`, `delete_post*`,
-    `set_*_visibility_after`, `move_*_after`) and records mutations.
+    `set_*_visibility_after`, `move_*_after`) and records mutations;
+  - adds an ACP module under **Board configuration → LBBS menu** that runs the
+    external menu generator;
+  - registers the `cron.task.lbbs.prune_change_log` phpBB cron task that prunes
+    old `phpbb_lbbs_change_log` rows.
 - `bin/lbbs-worker.php`: persistent CLI worker (GPL-2.0-only)
   - bootstraps phpBB from `LBBS_PHPBB_ROOT`;
   - reads newline-delimited JSON requests on stdin, writes flat JSON lines on
@@ -34,6 +40,42 @@ The worker defaults to the sibling `../phpBB3` directory; override with:
 ```bash
 export LBBS_PHPBB_ROOT=/path/to/phpBB3
 ```
+
+Environment variables:
+
+- `LBBS_PHPBB_ROOT`: absolute path to the phpBB3 installation that contains
+  `config.php`. The worker bootstraps phpBB from this directory and reads the
+  database settings from its `config.php`. When `bbsd` launches the worker,
+  LBBS sets this variable from the `phpbb_root` setting in `bbsd.conf`, so a
+  shell export is only needed for manual worker runs, the menu generator and
+  integration tests.
+- `LBBS_PHPBB_WORKER`: optional path to `bin/lbbs-worker.php` used by
+  `gen_section_menu_phpbb.php` (and the real-phpBB C integration test). When
+  unset, the generator looks for `../lbbs-connector-phpbb/bin/lbbs-worker.php`
+  next to the LBBS directory. `bbsd` uses `phpbb_worker` in `bbsd.conf`
+  instead.
+
+### Rebuilding the LBBS menu from the ACP
+
+After enabling the extension, open **Board configuration → LBBS menu**, set the
+paths to `gen_section_menu_phpbb.php`, optionally `bin/lbbs-worker.php`, and the
+PHP CLI executable, then click **Rebuild LBBS menu**. The generator runs as the
+web server user with `LBBS_PHPBB_ROOT` set to this phpBB installation, so that
+user must be able to read the generator/worker and write the LBBS
+`var/menu_merged.conf` file. A running `bbsd` reloads the menu on `SIGHUP`.
+
+### Change log cleanup
+
+The extension registers a phpBB cron task, `cron.task.lbbs.prune_change_log`,
+which runs at most once per hour and deletes `phpbb_lbbs_change_log` rows whose
+`change_time` is older than `lbbs_change_log_retention` seconds (default
+`86400`, i.e. one day). Change the retention period with the phpBB config key
+`lbbs_change_log_retention` (for example
+`php bin/phpbbcli.php config:set lbbs_change_log_retention 3600`). phpBB's web
+cron triggers the task on normal page requests; boards with little traffic can
+run `php bin/phpbbcli.php cron:run` (or `cron.php`) periodically instead. The
+retention window must exceed the longest period a running bbsd can go without
+successfully polling changes.
 
 ## Worker protocol
 
@@ -89,11 +131,14 @@ Notes:
   as its own hidden chain and all other articles stay in the new root chain; moved
   single posts are detached/reparented (split/merge posts); LBBS core also provides
   `section_list_promote_topic_root()` for promoting a non-first article to the topic root.
-- The worker is persistent: one process per backend instance (the loader child,
-  an SSH connection, or a session client process) handles sequential requests
-  until its backend is destroyed or the parent exits. Each request resets
-  phpBB's global user/auth context first, so a failed or successful request does
-  not leak the previous user's ACL or IP into the next one.
+- The worker is persistent: in LBBS's default direct mode, one process per
+  backend instance (the loader child, an SSH connection, or a session client
+  process) handles sequential requests until its backend is destroyed or the
+  parent exits. When LBBS is configured with `phpbb_daemon`, the LBBS `phpbbd`
+  daemon keeps a pool of worker processes and reuses them across requests.
+  Each worker still handles one request at a time, and every request resets
+  phpBB's global user/auth context first, so a failed or successful request
+  does not leak the previous user's ACL or IP into the next one.
 
 ## Integration tests
 
