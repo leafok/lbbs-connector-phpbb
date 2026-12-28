@@ -1319,11 +1319,13 @@ innd_max_article 65536
                 "'upload_dir_size', 'load_online_time')")
         }
         user_posts = self.query(
-            f"SELECT user_posts, user_allow_viewonline FROM phpbb_users WHERE user_id={self.args.admin_id}")
+            f"SELECT user_posts, user_allow_viewonline, user_permissions FROM phpbb_users "
+            f"WHERE user_id={self.args.admin_id}")
         if user_posts:
             self.baseline['user_id'] = self.args.admin_id
             self.baseline['user_posts'] = int(user_posts[0]['user_posts'])
             self.baseline['user_allow_viewonline'] = int(user_posts[0]['user_allow_viewonline'])
+            self.baseline['user_permissions'] = user_posts[0]['user_permissions']
         self.baseline['online_sessions'] = []
 
         self.temp_forum_id = int(json.loads(

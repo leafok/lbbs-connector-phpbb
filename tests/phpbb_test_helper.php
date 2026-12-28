@@ -118,6 +118,7 @@ elseif ($command === 'create_forum')
 	$pdo->exec("INSERT INTO {$prefix}acl_groups (group_id, forum_id, auth_option_id, auth_role_id, auth_setting)
 		SELECT group_id, $forum_id, auth_option_id, auth_role_id, auth_setting
 		FROM {$prefix}acl_groups WHERE forum_id = $src_forum_id");
+	$pdo->exec("UPDATE {$prefix}users SET user_permissions = ''");
 
 	echo json_encode(array('forum_id' => $forum_id, 'left_id' => $left_id, 'right_id' => $my_right_id)), "\n";
 }
@@ -430,6 +431,11 @@ elseif ($command === 'cleanup')
 	{
 		$stmt = $pdo->prepare("UPDATE {$prefix}users SET user_allow_viewonline = ? WHERE user_id = ?");
 		$stmt->execute(array((int) $cfg['user_allow_viewonline'], (int) $cfg['user_id']));
+	}
+	if (isset($cfg['user_id'], $cfg['user_permissions']))
+	{
+		$stmt = $pdo->prepare("UPDATE {$prefix}users SET user_permissions = ? WHERE user_id = ?");
+		$stmt->execute(array((string) $cfg['user_permissions'], (int) $cfg['user_id']));
 	}
 	$pdo->commit();
 	foreach ($attach_files as $attach_file)
