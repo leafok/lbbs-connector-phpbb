@@ -7,7 +7,7 @@
  * Usage: php phpbb_test_helper.php <phpbb_root> <command> [args...]
  * Commands: set_password, restore_password, create_forum, clear_tracking,
  *           online_insert, online_delete, set_user_allow_viewonline, set_config,
- *           set_user_fields, query, cleanup
+ *           set_user_fields, zebra_set, query, cleanup
  */
 
 if ($argc < 3)
@@ -275,6 +275,26 @@ elseif ($command === 'set_user_fields')
 	$stmt->execute($params);
 	echo "ok\n";
 }
+elseif ($command === 'zebra_set')
+{
+	$cfg = json_decode(read_stdin(), true);
+	if (!is_array($cfg) || !isset($cfg['user_id'], $cfg['zebra_id']))
+	{
+		fail('zebra_set requires user_id and zebra_id');
+	}
+	$owner = (int) $cfg['user_id'];
+	$zebra_id = (int) $cfg['zebra_id'];
+	if ($owner <= 0 || $zebra_id <= 0)
+	{
+		fail('zebra_set requires positive user_id and zebra_id');
+	}
+	$friend = ((int) ($cfg['friend'] ?? 0) !== 0) ? 1 : 0;
+	$foe = ((int) ($cfg['foe'] ?? 0) !== 0) ? 1 : 0;
+	$stmt = $pdo->prepare("INSERT INTO {$prefix}zebra (user_id, zebra_id, friend, foe) VALUES (?, ?, ?, ?) "
+		. 'ON DUPLICATE KEY UPDATE friend = VALUES(friend), foe = VALUES(foe)');
+	$stmt->execute(array($owner, $zebra_id, $friend, $foe));
+	echo "ok\n";
+}
 elseif ($command === 'set_config')
 {
 	if (!isset($argv[4]) || preg_match('/^[a-z0-9_]+$/', $argv[3]) !== 1)
@@ -390,6 +410,27 @@ elseif ($command === 'cleanup')
 				fail("online session_id must be 32 hex characters: $session_id");
 			}
 			$del_stmt->execute(array((string) $session_id));
+		}
+	}
+	if (isset($cfg['zebra_owner_id']) && isset($cfg['zebra_rows']) && is_array($cfg['zebra_rows']))
+	{
+		$owner = (int) $cfg['zebra_owner_id'];
+		if ($owner <= 0)
+		{
+			fail('zebra cleanup requires positive zebra_owner_id');
+		}
+		$stmt = $pdo->prepare("DELETE FROM {$prefix}zebra WHERE user_id = ?");
+		$stmt->execute(array($owner));
+		$ins = $pdo->prepare("INSERT INTO {$prefix}zebra (user_id, zebra_id, friend, foe) VALUES (?, ?, ?, ?)");
+		foreach ($cfg['zebra_rows'] as $row)
+		{
+			if (!is_array($row) || !isset($row['zebra_id']))
+			{
+				fail('zebra cleanup row requires zebra_id');
+			}
+			$ins->execute(array($owner, (int) $row['zebra_id'],
+				((int) ($row['friend'] ?? 0) !== 0) ? 1 : 0,
+				((int) ($row['foe'] ?? 0) !== 0) ? 1 : 0));
 		}
 	}
 	if (isset($cfg['user_snapshots']) && is_array($cfg['user_snapshots']))

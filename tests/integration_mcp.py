@@ -771,6 +771,77 @@ innd_max_article 65536
         c.eq(self.bookmark_count(uid, topic_c['id']), 0,
              'favorite_save removes bookmark via current root AID')
 
+    def friend_uids(self, uid):
+        _end, records = self.worker_call({'action': 'friend_load', 'uid': int(uid)})
+        return {int(r['uid']) for r in records if r.get('type') == 'friend'}
+
+    def zebra_row(self, uid, zebra_id):
+        rows = self.query(
+            f"SELECT friend, foe FROM phpbb_zebra "
+            f"WHERE user_id={int(uid)} AND zebra_id={int(zebra_id)}")
+        if not rows:
+            return None
+        return (int(rows[0]['friend']), int(rows[0]['foe']))
+
+    def test_friend_flow(self):
+        c = self.checks
+        uid = self.args.admin_id
+        baseline_zebra = {int(r['zebra_id']) for r in self.baseline.get('zebra_rows', [])}
+        rows = self.query(
+            f"SELECT user_id FROM phpbb_users WHERE user_type IN (0, 3) "
+            f"AND user_id <> 1 AND user_id <> {int(uid)} ORDER BY user_id")
+        targets = [int(r['user_id']) for r in rows
+                   if int(r['user_id']) not in baseline_zebra][:2]
+        if len(targets) < 2:
+            raise TestFailure('friend flow requires two phpBB users without baseline zebra rows')
+        target_a, target_b = targets
+
+        reads = self.friend_uids(uid)
+        c.check(target_a not in reads and target_b not in reads,
+                'friend_load starts without fixture users')
+
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [target_a, target_b], 'removes': []})
+        c.eq(self.friend_uids(uid), {target_a, target_b},
+             'friend_save adds both friends')
+        c.eq(self.zebra_row(uid, target_a), (1, 0),
+             'friend_save stores friend=1 foe=0')
+
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [target_a, target_a, uid, 999999], 'removes': []})
+        c.eq(self.friend_uids(uid), {target_a, target_b},
+             'duplicate, self and missing friend adds are ignored')
+
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [], 'removes': [target_a]})
+        c.eq(self.friend_uids(uid), {target_b},
+             'friend_save removes target A')
+        c.eq(self.zebra_row(uid, target_a), None,
+             'friend_save deletes a removed friend row')
+
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [target_a], 'removes': [target_b]})
+        c.eq(self.friend_uids(uid), {target_a},
+             'friend_save applies mixed add and remove in one request')
+
+        self.php_helper('zebra_set', input_text=json.dumps({
+            'user_id': uid, 'zebra_id': target_b, 'friend': 0, 'foe': 1}))
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [target_b], 'removes': []})
+        c.eq(self.zebra_row(uid, target_b), (1, 0),
+             'friend_save converts an existing foe row to friend')
+        c.eq(self.friend_uids(uid), {target_a, target_b},
+             'friend_load reflects converted friend')
+
+        self.php_helper('zebra_set', input_text=json.dumps({
+            'user_id': uid, 'zebra_id': target_a, 'friend': 0, 'foe': 1}))
+        self.worker_call({'action': 'friend_save', 'uid': uid,
+                          'adds': [], 'removes': [target_a]})
+        c.eq(self.zebra_row(uid, target_a), (0, 1),
+             'friend_save removal leaves a foe row untouched')
+        c.eq(self.friend_uids(uid), {target_b},
+             'friend_load excludes an untouched foe row')
+
     def view_log_aids(self, uid):
         _end, records = self.worker_call({'action': 'view_log', 'uid': int(uid)})
         return {int(r['aid']) for r in records if r.get('type') == 'view'}
@@ -1326,6 +1397,13 @@ innd_max_article 65536
             self.baseline['user_posts'] = int(user_posts[0]['user_posts'])
             self.baseline['user_allow_viewonline'] = int(user_posts[0]['user_allow_viewonline'])
             self.baseline['user_permissions'] = user_posts[0]['user_permissions']
+        self.baseline['zebra_owner_id'] = self.args.admin_id
+        self.baseline['zebra_rows'] = [
+            {'zebra_id': int(r['zebra_id']), 'friend': int(r['friend']), 'foe': int(r['foe'])}
+            for r in self.query(
+                f"SELECT zebra_id, friend, foe FROM phpbb_zebra "
+                f"WHERE user_id={self.args.admin_id} ORDER BY zebra_id")
+        ]
         self.baseline['online_sessions'] = []
 
         self.temp_forum_id = int(json.loads(
@@ -1355,6 +1433,7 @@ innd_max_article 65536
         self.test_signature_notify_mapping(self.args.forum_id)
         self.test_view_log_flow(self.temp_forum_id)
         self.test_favorite_flow(self.temp_forum_id)
+        self.test_friend_flow()
         self.test_online_list_flow()
         self.test_user_list_flow()
         c = self.checks

@@ -97,6 +97,8 @@ Request (stdin): one JSON object per line, e.g.
 {"action":"view_log_save","uid":84,"aids":[4,5]}
 {"action":"favorite_load","uid":84}
 {"action":"favorite_save","uid":84,"adds":[4],"removes":[7]}
+{"action":"friend_load","uid":84}
+{"action":"friend_save","uid":84,"adds":[5],"removes":[6]}
 {"action":"online_list"}
 {"action":"user_list"}
 ```
@@ -132,6 +134,8 @@ Actions:
 | `view_log_save` | mark posts read for `uid`: insert/update `topics_track` and `forums_track` `mark_time` monotonically, merging per topic/forum |
 | `favorite_load` | bookmarked topics for `uid` as `{"type":"favorite","aid":<topic_first_post_id>}` lines, ordered by root AID |
 | `favorite_save` | add/remove phpBB `bookmarks` rows for `uid`; changed AIDs resolve to topics through `posts.topic_id`, removals run before additions |
+| `friend_load` | friends for `uid` as `{"type":"friend","uid":<zebra_id>}` lines from `phpbb_zebra` (`friend = 1`), ordered by `zebra_id` |
+| `friend_save` | add/remove phpBB `zebra` rows for `uid`; additions are limited to active users and convert existing foe rows to friends, removals delete only `friend = 1` rows |
 | `online_list` | public online registered users within phpBB's `load_online_time` window as `{"type":"online_user",...}` lines; end record carries `user_count` and distinct-IP `guest_count` |
 | `user_list` | registered phpBB users (`USER_NORMAL`/`USER_FOUNDER`) as `{"type":"user",...}` lines ordered by `username_clean`, `user_id`; end record carries `user_count` |
 
@@ -168,6 +172,7 @@ Notes:
   `/download/file.php?id=<attach_id>`; the worker does not proxy downloads.
 - View tracking uses phpBB's own tables: `view_log` returns `{"type":"view","aid":<post_id>}` lines for posts whose `post_time <= topics_track.mark_time`; `view_log_save` resolves each AID to its current `topic_id` and `forum_id`, takes the maximum `post_time`, and only inserts rows or advances existing `mark_time` values (never decreases them). `topics_track.forum_id` is refreshed to the topic's current forum.
 - Topic favorites use phpBB's `bookmarks` table: `favorite_load` joins bookmarks to topics and returns each topic's current `topic_first_post_id` as the favorite AID. A topic reroot does not rewrite bookmark rows; loading follows the new root while stale old-root AIDs are left to the user. `favorite_save` resolves changed AIDs through `posts.topic_id`, deletes matching bookmark rows, and inserts missing rows with `INSERT IGNORE`; duplicate adds are idempotent and removals run before adds when one request touches the same topic both ways.
+- Friends use phpBB's `zebra` table: `friend_load` joins `friend = 1` rows with active users (`USER_NORMAL`/`USER_FOUNDER`), excluding self and anonymous. `friend_save` deduplicates positive non-self IDs, verifies additions against active users, deletes matching rows with `friend = 1` only, and upserts additions with `ON DUPLICATE KEY UPDATE friend = 1, foe = 0`, so adding an existing foe converts it to a friend while removals leave foe rows untouched. Removals and additions run in one transaction.
 - User lists read `phpbb_users` rows with `user_type` `USER_NORMAL` or `USER_FOUNDER`, ordered by `username_clean ASC, user_id ASC` and capped at 100000 rows. Each `user` record contains `uid`, `username`, `signup_dt` (`user_regdate`), `last_login_dt` (`user_lastvisit`), `birthday` (UTC midnight timestamp parsed from phpBB's `DD-MM-YYYY` `user_birthday`; year `0` is validated as leap year 2000, and malformed/empty values return `0`), and `exp` (`user_posts`). Guest, bot and inactive rows (`user_type` 1/2) are excluded.
 - Online lists use phpBB's `sessions` table and `load_online_time` (minutes) as the time window. `guest_count` is the number of distinct `session_ip` values for `session_user_id=ANONYMOUS` within the window, matching phpBB's `viewonline.php`. Registered rows require `session_viewonline=1` and `user_allow_viewonline=1`, are ordered newest-first and deduplicated by uid (first row per user), and are capped at 10000 rows. Each `online_user` record contains `uid`, `username`, `session_id`, `ip`, `current_action`, `login_tm` (`session_start`) and `last_tm` (`session_time`). `session_page` maps to an existing LBBS `user_action_map` action name (forum/topic pages to `VIEW_ARTICLE`, posting modes to reply/edit/post actions, online list, member list/mail, downloads and UCP PM/bookmark/friend pages); pages without a specific LBBS action map to `WWW`. The terminal `online` action uses the reverse page mapping so phpBB `viewonline.php` and LBBS stay consistent.
 - First-post changes use a `topic / reroot` change action: the old root is detached
@@ -199,7 +204,10 @@ creates a temporary forum/topics through the worker, drives real MCP actions
 delete/restore topic, delete/restore individual posts and delete/restore the
 first post) through `mcp.php`, uploads and deletes a real post attachment through
 `posting.php`, exercises worker `favorite_load`/`favorite_save` against
-`phpbb_bookmarks` including a topic reroot, checks `online_list` against
+`phpbb_bookmarks` including a topic reroot, exercises worker
+`friend_load`/`friend_save` against `phpbb_zebra` (add/load, invalid additions,
+removal, mixed changes, foe-to-friend conversion and foe rows remaining after
+friend removal), checks `online_list` against
 temporary phpBB sessions with a custom `load_online_time` window (distinct guest
 IPs, hidden-session filtering, uid deduplication and `session_page` action
 mapping), checks `user_list` ordering, `user_type` filtering and field/birthday

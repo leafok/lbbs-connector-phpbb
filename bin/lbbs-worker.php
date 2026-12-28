@@ -1690,6 +1690,120 @@ function lbbs_favorite_save($req)
 	lbbs_emit(array('type' => 'end', 'ok' => true));
 }
 
+function lbbs_friend_load($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$sql = 'SELECT DISTINCT z.zebra_id AS uid FROM ' . ZEBRA_TABLE . ' z '
+		. 'INNER JOIN ' . USERS_TABLE . ' u ON u.user_id = z.zebra_id '
+		. 'WHERE z.user_id = ' . $uid . ' AND z.friend = 1 '
+		. 'AND z.zebra_id <> ' . ANONYMOUS . ' AND z.zebra_id <> ' . $uid . ' '
+		. 'AND u.user_type IN (' . USER_NORMAL . ', ' . USER_FOUNDER . ') '
+		. 'ORDER BY z.zebra_id';
+	$result = $db->sql_query($sql);
+	$count = 0;
+	while ($row = $db->sql_fetchrow($result))
+	{
+		lbbs_emit(array(
+			'type' => 'friend',
+			'uid'  => (int) $row['uid'],
+		));
+		$count++;
+	}
+	$db->sql_freeresult($result);
+	lbbs_emit(array('type' => 'end', 'ok' => true, 'count' => $count));
+}
+
+function lbbs_friend_save($req)
+{
+	global $db;
+
+	$uid = (int) ($req['uid'] ?? 0);
+	if ($uid <= 0)
+	{
+		lbbs_fail('invalid_request', 'uid is required');
+	}
+	$raw_adds = $req['adds'] ?? array();
+	$raw_removes = $req['removes'] ?? array();
+	if (!is_array($raw_adds) || !is_array($raw_removes))
+	{
+		lbbs_fail('invalid_request', 'adds and removes must be arrays');
+	}
+	$adds = array();
+	foreach ($raw_adds as $raw_uid)
+	{
+		$zebra_id = (int) $raw_uid;
+		if ($zebra_id > 0 && $zebra_id !== $uid)
+		{
+			$adds[$zebra_id] = $zebra_id;
+		}
+	}
+	$removes = array();
+	foreach ($raw_removes as $raw_uid)
+	{
+		$zebra_id = (int) $raw_uid;
+		if ($zebra_id > 0 && $zebra_id !== $uid)
+		{
+			$removes[$zebra_id] = $zebra_id;
+		}
+	}
+	if (!empty($adds))
+	{
+		$sql = 'SELECT user_id FROM ' . USERS_TABLE
+			. ' WHERE user_type IN (' . USER_NORMAL . ', ' . USER_FOUNDER . ')'
+			. ' AND user_id <> ' . ANONYMOUS . ' AND user_id <> ' . $uid
+			. ' AND ' . $db->sql_in_set('user_id', array_keys($adds));
+		$result = $db->sql_query($sql);
+		$valid_adds = array();
+		while ($row = $db->sql_fetchrow($result))
+		{
+			$zebra_id = (int) $row['user_id'];
+			$valid_adds[$zebra_id] = $zebra_id;
+		}
+		$db->sql_freeresult($result);
+		$adds = $valid_adds;
+	}
+	if (empty($adds) && empty($removes))
+	{
+		lbbs_emit(array('type' => 'end', 'ok' => true));
+		return;
+	}
+
+	$db->sql_transaction('begin');
+	if (!empty($removes))
+	{
+		foreach (array_chunk(array_values($removes), 200) as $chunk)
+		{
+			$sql = 'DELETE FROM ' . ZEBRA_TABLE
+				. ' WHERE user_id = ' . $uid . ' AND friend = 1'
+				. ' AND ' . $db->sql_in_set('zebra_id', $chunk);
+			$db->sql_query($sql);
+		}
+	}
+	if (!empty($adds))
+	{
+		foreach (array_chunk(array_values($adds), 200) as $chunk)
+		{
+			$values = array();
+			foreach ($chunk as $zebra_id)
+			{
+				$values[] = '(' . $uid . ', ' . (int) $zebra_id . ', 1, 0)';
+			}
+			$sql = 'INSERT INTO ' . ZEBRA_TABLE
+				. ' (user_id, zebra_id, friend, foe) VALUES ' . implode(', ', $values)
+				. ' ON DUPLICATE KEY UPDATE friend = 1, foe = 0';
+			$db->sql_query($sql);
+		}
+	}
+	$db->sql_transaction('commit');
+	lbbs_emit(array('type' => 'end', 'ok' => true));
+}
+
 $phpbb_root_path = getenv('LBBS_PHPBB_ROOT');
 if (!$phpbb_root_path)
 {
@@ -2126,6 +2240,14 @@ while (($raw = fgets(STDIN)) !== false)
 
 		case 'favorite_save':
 			lbbs_favorite_save($req);
+			break;
+
+		case 'friend_load':
+			lbbs_friend_load($req);
+			break;
+
+		case 'friend_save':
+			lbbs_friend_save($req);
 			break;
 
 		default:

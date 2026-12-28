@@ -73,6 +73,8 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 {"action":"view_log_save","uid":84,"aids":[4,5]}
 {"action":"favorite_load","uid":84}
 {"action":"favorite_save","uid":84,"adds":[4],"removes":[7]}
+{"action":"friend_load","uid":84}
+{"action":"friend_save","uid":84,"adds":[5],"removes":[6]}
 {"action":"online_list"}
 {"action":"user_list"}
 ```
@@ -106,6 +108,8 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
 | `view_log_save` | 为 `uid` 标记已读帖子：单调插入或更新 `topics_track` 与 `forums_track` 的 `mark_time`，按主题/版块合并 |
 | `favorite_load` | 返回 `uid` 已收藏的主题，按根文章 AID 排序，记录格式为 `{"type":"favorite","aid":<topic_first_post_id>}` |
 | `favorite_save` | 为 `uid` 添加/删除 phpBB `bookmarks` 记录；变更 AID 通过 `posts.topic_id` 解析到主题，先执行删除再执行添加 |
+| `friend_load` | 返回 `uid` 的好友（`phpbb_zebra` 中 `friend = 1` 的记录），按 `zebra_id` 排序，记录格式为 `{"type":"friend","uid":<zebra_id>}` |
+| `friend_save` | 为 `uid` 添加/删除 phpBB `zebra` 记录；添加仅限有效用户并把已有 foe 行转换为好友，删除只移除 `friend = 1` 的行 |
 | `online_list` | 按 phpBB `load_online_time` 时间窗返回公开可见的在线注册用户，记录格式为 `{"type":"online_user",...}`；结束记录包含 `user_count` 和按唯一 IP 统计的 `guest_count` |
 | `user_list` | 返回 phpBB 注册用户（`USER_NORMAL`/`USER_FOUNDER`），按 `username_clean`、`user_id` 排序，记录格式为 `{"type":"user",...}`；结束记录包含 `user_count` |
 
@@ -137,6 +141,7 @@ cron 会在正常页面请求时触发该任务；流量较少的站点也可以
   `/download/file.php?id=<attach_id>` 生成附件下载链接；worker 不代理下载。
 - 浏览状态使用 phpBB 自有表：`view_log` 为 `post_time <= topics_track.mark_time` 的帖子输出 `{"type":"view","aid":<post_id>}` 行；`view_log_save` 把每个 AID 解析到当前 `topic_id` 和 `forum_id`，取最大的 `post_time`，仅插入缺失行或前进已有 `mark_time`（不减小）。`topics_track.forum_id` 会刷新为主题当前所在版块。
 - 主题收藏使用 phpBB 的 `bookmarks` 表：`favorite_load` 将书签与主题连接，返回每个主题当前的 `topic_first_post_id` 作为收藏 AID。主题重新定根不会改写书签记录；加载会跟随新根，旧的根文章 AID 留给用户自行处理。`favorite_save` 通过 `posts.topic_id` 解析变更 AID，删除对应书签并用 `INSERT IGNORE` 补齐缺失记录；重复添加是幂等的，同一请求同时涉及同一主题的删除与添加时先删除后添加。
+- 好友使用 phpBB 的 `zebra` 表：`friend_load` 将 `friend = 1` 的行与有效用户（`USER_NORMAL`/`USER_FOUNDER`）连接，排除自己和游客。`friend_save` 对正整数且非自己的 ID 去重，只在有效用户中验证添加项，删除时只匹配 `friend = 1` 的行，添加时以 `ON DUPLICATE KEY UPDATE friend = 1, foe = 0` 写入，因此把已有 foe 加为好友会转换为好友，而移除好友不会改动 foe 行。删除与添加在同一事务内执行。
 - 用户列表读取 `phpbb_users` 中 `user_type` 为 `USER_NORMAL` 或 `USER_FOUNDER` 的记录，按 `username_clean ASC, user_id ASC` 排序，最多 100000 行。每条 `user` 记录包含 `uid`、`username`、`signup_dt`（`user_regdate`）、`last_login_dt`（`user_lastvisit`）、`birthday`（从 phpBB 的 `DD-MM-YYYY` 格式 `user_birthday` 解析为 UTC 零点时间戳；年份 `0` 按闰年 2000 校验，无效或空值返回 `0`）和 `exp`（`user_posts`）。游客、机器人和未激活用户（`user_type` 1/2）不返回。
 - 在线列表使用 phpBB 的 `sessions` 表，并以 `load_online_time`（分钟）作为时间窗。`guest_count` 为时间窗内 `session_user_id=ANONYMOUS` 的唯一 `session_ip` 数量，与 phpBB `viewonline.php` 一致。注册用户行要求 `session_viewonline=1` 且 `user_allow_viewonline=1`，按最新会话优先排序并按 uid 去重（每个用户保留第一行），最多 10000 行。每条 `online_user` 记录包含 `uid`、`username`、`session_id`、`ip`、`current_action`、`login_tm`（`session_start`）和 `last_tm`（`session_time`）。`session_page` 映射到 LBBS `user_action_map` 中已定义的动作名（版块/主题页映射为 `VIEW_ARTICLE`，发帖模式映射为回复/编辑/发帖动作，以及在线列表、会员列表/邮件、下载和 UCP 私信/收藏/好友页面）；没有对应 LBBS 动作的页面映射为 `WWW`。终端的 `online` 动作使用反向页面映射，使 phpBB `viewonline.php` 与 LBBS 保持一致。
 - 首帖变更使用 `topic / reroot` 变更动作：旧根被分离成自身隐藏链，
@@ -162,6 +167,7 @@ python3 tests/integration_mcp.py --phpbb-root /path/to/phpBB3
 操作（锁定/解锁、置顶/普通、移动、拆分、合并帖子、合并主题、fork、删除/恢复主题、
 删除/恢复单篇帖子以及删除/恢复首帖）以及通过 `posting.php` 上传和删除真实附件；
 通过 worker 的 `favorite_load`/`favorite_save` 对 `phpbb_bookmarks` 做收藏读写及主题重定根校验；
+通过 worker 的 `friend_load`/`friend_save` 对 `phpbb_zebra` 做好友读写校验（添加/加载、无效添加、删除、混合变更、foe 转为好友，以及移除好友后保留 foe 行）；
 通过临时 phpBB 会话和自定义 `load_online_time` 窗口校验 `online_list`（唯一 IP 游客统计、
 隐藏会话过滤、uid 去重及 `session_page` 动作映射）；通过临时更新 `phpbb_users` 校验 `user_list`
 的排序、`user_type` 过滤及字段/生日映射；并校验数据库状态和 worker 变更流。当
