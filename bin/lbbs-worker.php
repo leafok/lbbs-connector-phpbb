@@ -90,7 +90,7 @@ function lbbs_bootstrap($root)
 {
 	global $phpbb_root_path, $phpEx, $phpbb_container, $cache, $user, $auth, $db, $config, $request,
 		$language, $phpbb_log, $phpbb_dispatcher, $phpbb_class_loader, $phpbb_class_loader_ext,
-		$lbbs_table_prefix, $table_prefix;
+		$lbbs_table_prefix, $table_prefix, $lbbs_db_driver, $lbbs_db_config;
 
 	$phpbb_root_path = rtrim($root, '/') . '/';
 	$phpEx = 'php';
@@ -130,6 +130,8 @@ function lbbs_bootstrap($root)
 	$builder = new \phpbb\di\container_builder($phpbb_root_path, $phpEx);
 	$phpbb_container = $builder->with_config($phpbb_config_php_file)->get_container();
 	$phpbb_container->get('request')->enable_super_globals();
+	$lbbs_db_driver = $phpbb_container->get('dbal.conn.driver');
+	$lbbs_db_config = $cfg;
 	require($phpbb_root_path . 'includes/compatibility_globals.' . $phpEx);
 	register_compatibility_globals();
 
@@ -159,6 +161,46 @@ function lbbs_bootstrap($root)
 	$user->ip = '127.0.0.1';
 	$user->browser = 'LBBS';
 	$user->forwarded_for = '';
+}
+
+function lbbs_db_ensure_connected()
+{
+	global $lbbs_db_driver, $lbbs_db_config;
+
+	if (!is_object($lbbs_db_driver))
+	{
+		return false;
+	}
+
+	$link = $lbbs_db_driver->get_db_connect_id();
+	if ($link instanceof \mysqli)
+	{
+		$result = @$link->query('SELECT 1');
+		if ($result instanceof \mysqli_result)
+		{
+			$result->free();
+			return true;
+		}
+		@$link->close();
+	}
+	if (!is_array($lbbs_db_config))
+	{
+		return false;
+	}
+
+	$lbbs_db_driver->sql_return_on_error(true);
+	$connected = $lbbs_db_driver->sql_connect(
+		$lbbs_db_config['dbhost'],
+		$lbbs_db_config['dbuser'],
+		$lbbs_db_config['dbpasswd'],
+		$lbbs_db_config['dbname'],
+		$lbbs_db_config['dbport'] ?? null,
+		false,
+		defined('PHPBB_DB_NEW_LINK') && PHPBB_DB_NEW_LINK
+	);
+	$lbbs_db_driver->sql_return_on_error(false);
+
+	return $connected !== false && !is_array($connected);
 }
 
 function lbbs_get_user($uid)
@@ -1846,6 +1888,17 @@ while (($raw = fgets(STDIN)) !== false)
 			'ok'            => false,
 			'error'         => 'bad_request',
 			'error_message' => 'stdin must be a JSON object with an action',
+		));
+		continue;
+	}
+
+	if (!lbbs_db_ensure_connected())
+	{
+		lbbs_emit(array(
+			'type'          => 'end',
+			'ok'            => false,
+			'error'         => 'db_connect_failed',
+			'error_message' => 'failed to reconnect to phpBB database',
 		));
 		continue;
 	}
