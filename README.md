@@ -63,7 +63,20 @@ paths to `gen_section_menu_phpbb.php`, optionally `bin/lbbs-worker.php`, and the
 PHP CLI executable, then click **Rebuild LBBS menu**. The generator runs as the
 web server user with `LBBS_PHPBB_ROOT` set to this phpBB installation, so that
 user must be able to read the generator/worker and write the LBBS
-`var/menu_merged.conf` file. A running `bbsd` reloads the menu on `SIGHUP`.
+`var/menu_merged.conf`, `var/bbs_top.txt` and `var/bbs_top_menu.conf` files (the
+last two are empty TOP10 placeholders required by `bbsd` in phpBB mode).
+Substitute your web server user if it is not `www-data`; on Debian/Ubuntu
+`setfacl` is provided by the `acl` package, and the write permission can be
+granted with ACLs:
+
+```bash
+sudo setfacl -m u:www-data:rw- /path/to/lbbs/var/menu_merged.conf \
+    /path/to/lbbs/var/bbs_top.txt /path/to/lbbs/var/bbs_top_menu.conf
+# if any of these files do not exist yet, or the web user must create them:
+sudo setfacl -m u:www-data:rwx /path/to/lbbs/var
+```
+
+A running `bbsd` reloads the menu on `SIGHUP`.
 
 ### Change log cleanup
 

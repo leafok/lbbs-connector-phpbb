@@ -390,7 +390,7 @@ class PhpBBTest:
         src_var = os.path.join(lbbs_root, 'var')
         if os.path.isdir(src_var):
             for name in os.listdir(src_var):
-                if name in ('articles', 'bbsd.lock', 'menu_merged.conf'):
+                if name in ('articles', 'bbsd.lock', 'menu_merged.conf', 'bbs_top.txt', 'bbs_top_menu.conf'):
                     continue
                 src_path = os.path.join(src_var, name)
                 dst_path = os.path.join(rt, 'var', name)
@@ -409,6 +409,10 @@ class PhpBBTest:
             ['php', os.path.join(lbbs_root, 'utils', 'bin', 'gen_section_menu_phpbb.php'),
              os.path.join(rt, 'var', 'menu_merged.conf')],
             cwd=lbbs_root, env=env, capture_output=True, text=True, check=True)
+        for name in ('bbs_top.txt', 'bbs_top_menu.conf'):
+            path = os.path.join(rt, 'var', name)
+            if not os.path.isfile(path):
+                raise TestFailure(f'generator did not create {name}')
 
         sock = socket.socket()
         sock.bind(('127.0.0.1', 0))

@@ -41,7 +41,16 @@ export LBBS_PHPBB_ROOT=/path/to/phpBB3
 
 ### 在 ACP 中重建 LBBS 菜单
 
-启用扩展后，打开 **版块配置 → LBBS 菜单**，设置 `gen_section_menu_phpbb.php` 的路径、可选的 `bin/lbbs-worker.php` 路径以及 PHP CLI 可执行文件，然后点击 **重建 LBBS 菜单**。生成器会以 Web 服务用户身份运行，并把 `LBBS_PHPBB_ROOT` 设置为本 phpBB 安装目录，因此该用户必须能读取生成器和 worker，并能写入 LBBS 的 `var/menu_merged.conf` 文件。运行中的 `bbsd` 在收到 `SIGHUP` 后会重新加载菜单。
+启用扩展后，打开 **版块配置 → LBBS 菜单**，设置 `gen_section_menu_phpbb.php` 的路径、可选的 `bin/lbbs-worker.php` 路径以及 PHP CLI 可执行文件，然后点击 **重建 LBBS 菜单**。生成器会以 Web 服务用户身份运行，并把 `LBBS_PHPBB_ROOT` 设置为本 phpBB 安装目录，因此该用户必须能读取生成器和 worker，并能写入 LBBS 的 `var/menu_merged.conf`、`var/bbs_top.txt` 和 `var/bbs_top_menu.conf` 文件（后两个是 phpBB 模式下 `bbsd` 启动所需的空 TOP10 占位文件）。若 Web 用户不是 `www-data`，请替换为实际用户；在 Debian/Ubuntu 上 `setfacl` 由 `acl` 包提供，可用 ACL 授予写入权限：
+
+```bash
+sudo setfacl -m u:www-data:rw- /path/to/lbbs/var/menu_merged.conf \
+    /path/to/lbbs/var/bbs_top.txt /path/to/lbbs/var/bbs_top_menu.conf
+# 这些文件中尚不存在或需要允许首次创建时，再授予目录写权限
+sudo setfacl -m u:www-data:rwx /path/to/lbbs/var
+```
+
+运行中的 `bbsd` 在收到 `SIGHUP` 后会重新加载菜单。
 
 ### 变更日志清理
 
