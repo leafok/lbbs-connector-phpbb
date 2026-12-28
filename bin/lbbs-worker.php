@@ -1986,13 +1986,14 @@ while (($raw = fgets(STDIN)) !== false)
 
 			if ($status !== LOGIN_SUCCESS)
 			{
+				// auth.provider.db returns one of the LOGIN_ERROR_* constants from
+				// includes/constants.php; the LOGIN_ERROR_OAUTH_* values in phpBB are
+				// language strings from the OAuth login-link flow, not constants.
 				$errors = array(
 					LOGIN_ERROR_USERNAME  => 'invalid_username',
 					LOGIN_ERROR_PASSWORD  => 'invalid_password',
 					LOGIN_ERROR_ACTIVE    => 'inactive',
 					LOGIN_ERROR_ATTEMPTS  => 'login_attempts',
-					LOGIN_ERROR_OAUTH_SERVICE_DOES_NOT_EXIST => 'oauth',
-					LOGIN_ERROR_OAUTH_INVALID_SERVICE => 'oauth',
 				);
 				$code = isset($errors[$status]) ? $errors[$status] : 'auth_failed';
 				lbbs_fail($code, (string) ($result['error_msg'] ?? 'login failed'));
