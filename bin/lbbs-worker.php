@@ -819,7 +819,17 @@ function lbbs_edit_post($req)
 
 	$poll = array();
 	$topic_type = (int) $topic['topic_type'];
-	$url = submit_post('edit', $subject, '', $topic_type, $poll, $data, true, true);
+	$poster_id = (int) $post['poster_id'];
+	if ($poster_id === ANONYMOUS)
+	{
+		$post_author = trim((string) $post['post_username']);
+	}
+	else
+	{
+		$poster = lbbs_get_user($poster_id);
+		$post_author = $poster ? trim((string) $poster['username']) : '';
+	}
+	$url = submit_post('edit', $subject, $post_author, $topic_type, $poll, $data, true, true);
 	if ($notify_allowed)
 	{
 		lbbs_set_topic_watch($watch_uid, $topic_id, $notify);

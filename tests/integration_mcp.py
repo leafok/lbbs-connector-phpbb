@@ -1176,6 +1176,10 @@ innd_max_article 65536
             'subject': 'MCP Signature Notify', 'message': 'sig notify root edited',
             'client_ip': '127.0.0.1', 'reply_note': 1})
         c.eq(self.post_enable_sig(root_id), 1, 'edit preserves existing enable_sig')
+        topics = self.query(
+            f"SELECT topic_first_poster_name FROM phpbb_topics WHERE topic_id={topic_id}")
+        c.eq(str(topics[0]['topic_first_poster_name']), self.args.admin_username,
+             'edit preserves topic_first_poster_name')
         c.eq(self.topic_watch_count(topic_id, self.args.admin_id), 1,
              'edit with reply_note=1 restores topics_watch row')
         end, _ = self.worker_call({'action': 'fetch', 'post_id': root_id})
