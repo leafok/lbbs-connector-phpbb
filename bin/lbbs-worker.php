@@ -29,6 +29,7 @@ error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 
 const LBBS_WORKER_VERSION = '0.1.0';
 const LBBS_MAX_ATTACHMENTS = 64;
+const LBBS_MAX_MODERATORS = 3;
 
 class LBBSWorkerFailure extends RuntimeException
 {
@@ -84,6 +85,13 @@ function lbbs_normalize_ip($ip)
 	}
 	$norm = @inet_ntop($packed);
 	return ($norm === false) ? '' : $norm;
+}
+
+function lbbs_plain_text($s)
+{
+	$s = strip_tags((string) $s);
+	$s = html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+	return trim(preg_replace('/\s+/u', ' ', $s));
 }
 
 function lbbs_bootstrap($root)
@@ -2022,6 +2030,45 @@ while (($raw = fgets(STDIN)) !== false)
 			}
 			lbbs_set_user_context($row, $client_ip);
 
+			$moderators = array();
+			$sql = 'SELECT forum_id, user_id, username FROM ' . MODERATOR_CACHE_TABLE
+				. ' WHERE user_id > 0 ORDER BY forum_id, user_id';
+			$result = $db->sql_query($sql);
+			while ($m = $db->sql_fetchrow($result))
+			{
+				$fid = (int) $m['forum_id'];
+				if (!isset($moderators[$fid]))
+				{
+					$moderators[$fid] = array();
+				}
+				if (count($moderators[$fid]) < LBBS_MAX_MODERATORS)
+				{
+					$moderators[$fid][(int) $m['user_id']] = (string) $m['username'];
+				}
+			}
+			$db->sql_freeresult($result);
+
+			$sql = 'SELECT m.forum_id, u.user_id, u.username FROM ' . MODERATOR_CACHE_TABLE . ' m '
+				. 'INNER JOIN ' . USER_GROUP_TABLE . ' ug ON ug.group_id = m.group_id AND ug.user_pending = 0 '
+				. 'INNER JOIN ' . USERS_TABLE . ' u ON u.user_id = ug.user_id '
+				. 'WHERE m.group_id > 0 ORDER BY m.forum_id, m.group_id, u.user_id';
+			$result = $db->sql_query($sql);
+			while ($m = $db->sql_fetchrow($result))
+			{
+				$fid = (int) $m['forum_id'];
+				$uid = (int) $m['user_id'];
+				if (!isset($moderators[$fid]))
+				{
+					$moderators[$fid] = array();
+				}
+				if (count($moderators[$fid]) >= LBBS_MAX_MODERATORS || isset($moderators[$fid][$uid]))
+				{
+					continue;
+				}
+				$moderators[$fid][$uid] = (string) $m['username'];
+			}
+			$db->sql_freeresult($result);
+
 			$sql = 'SELECT f.forum_id, f.parent_id, f.forum_name, f.forum_desc, f.forum_type, f.forum_status, '
 				. 'f.left_id, f.right_id, '
 				. '(SELECT COUNT(*) FROM ' . POSTS_TABLE . ' p INNER JOIN ' . TOPICS_TABLE . ' t ON t.topic_id = p.topic_id '
@@ -2037,11 +2084,13 @@ while (($raw = fgets(STDIN)) !== false)
 				{
 					$can_mod = ($auth->acl_get('m_edit', $fid) || $auth->acl_get('m_delete', $fid)) ? 1 : 0;
 				}
-				lbbs_emit(array(
+				$mod_list = isset($moderators[$fid]) ? array_values($moderators[$fid]) : array();
+				$board = array(
 					'type'         => 'board',
 					'board_id'     => $fid,
 					'parent_id'    => (int) $forum['parent_id'],
 					'name'         => (string) $forum['forum_name'],
+					'title'        => lbbs_plain_text($forum['forum_desc']),
 					'description'  => (string) $forum['forum_desc'],
 					'forum_type'   => (int) $forum['forum_type'],
 					'status'       => (int) $forum['forum_status'],
@@ -2050,7 +2099,13 @@ while (($raw = fgets(STDIN)) !== false)
 					'can_reply'    => $auth->acl_get('f_reply', $fid) ? 1 : 0,
 					'can_moderate' => $can_mod,
 					'article_count'=> (int) $forum['article_count'],
-				));
+					'moderator_count' => count($mod_list),
+				);
+				foreach ($mod_list as $i => $name)
+				{
+					$board['moderator_' . ($i + 1)] = $name;
+				}
+				lbbs_emit($board);
 				$count++;
 			}
 			$db->sql_freeresult($result);
