@@ -47,6 +47,7 @@ class main_module
 		$generator = isset($config['lbbs_menu_generator']) ? (string) $config['lbbs_menu_generator'] : '';
 		$worker = isset($config['lbbs_menu_worker']) ? (string) $config['lbbs_menu_worker'] : '';
 		$php = isset($config['lbbs_menu_php']) ? (string) $config['lbbs_menu_php'] : 'php';
+		$data_dir = isset($config['lbbs_data_dir']) ? (string) $config['lbbs_data_dir'] : '';
 
 		if ($request->is_set_post('submit'))
 		{
@@ -58,6 +59,7 @@ class main_module
 			$generator = trim((string) $request->variable('lbbs_menu_generator', '', false));
 			$worker = trim((string) $request->variable('lbbs_menu_worker', '', false));
 			$php = trim((string) $request->variable('lbbs_menu_php', '', false));
+			$data_dir = trim((string) $request->variable('lbbs_data_dir', '', false));
 
 			if ($php === '')
 			{
@@ -78,6 +80,17 @@ class main_module
 				$errors[] = $language->lang('ACP_LBBS_MENU_WORKER_MISSING', $this->escape_html($worker));
 			}
 
+			// The optional [data-dir] generator argument must be absolute; a missing directory
+			// is allowed, the generator creates it
+			if ($data_dir !== '' && $data_dir[0] !== '/')
+			{
+				$errors[] = $language->lang('ACP_LBBS_MENU_DATA_DIR_RELATIVE', $this->escape_html($data_dir));
+			}
+			else if ($data_dir !== '' && !is_dir($data_dir) && file_exists($data_dir))
+			{
+				$errors[] = $language->lang('ACP_LBBS_MENU_DATA_DIR_NOT_DIR', $this->escape_html($data_dir));
+			}
+
 			if (!function_exists('proc_open'))
 			{
 				$errors[] = $language->lang('ACP_LBBS_MENU_PROC_UNAVAILABLE');
@@ -94,9 +107,10 @@ class main_module
 				$config->set('lbbs_menu_generator', $generator);
 				$config->set('lbbs_menu_worker', $worker);
 				$config->set('lbbs_menu_php', $php);
+				$config->set('lbbs_data_dir', $data_dir);
 
 				@set_time_limit(0);
-				$result = $this->run_generator($php, $generator, $worker, $phpbb_root);
+				$result = $this->run_generator($php, $generator, $worker, $phpbb_root, $data_dir);
 
 				if ($result['ok'])
 				{
@@ -133,6 +147,7 @@ class main_module
 			'LBBS_MENU_GENERATOR'	=> $this->escape_html($generator),
 			'LBBS_MENU_WORKER'		=> $this->escape_html($worker),
 			'LBBS_MENU_PHP'			=> $this->escape_html($php),
+			'LBBS_DATA_DIR'			=> $this->escape_html($data_dir),
 			'U_ACTION'				=> $this->u_action,
 		));
 	}
@@ -148,15 +163,23 @@ class main_module
 		return $root;
 	}
 
-	protected function run_generator($php, $generator, $worker, $phpbb_root)
+	protected function run_generator($php, $generator, $worker, $phpbb_root, $data_dir = '')
 	{
 		if (PHP_VERSION_ID >= 70400)
 		{
 			$command = array($php, $generator);
+			if ($data_dir !== '')
+			{
+				$command[] = $data_dir;
+			}
 		}
 		else
 		{
 			$command = escapeshellarg($php) . ' ' . escapeshellarg($generator);
+			if ($data_dir !== '')
+			{
+				$command .= ' ' . escapeshellarg($data_dir);
+			}
 		}
 
 		$env = getenv();
