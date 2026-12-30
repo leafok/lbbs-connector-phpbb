@@ -57,6 +57,19 @@ function lbbs_fail($code, $message, $exit_code = 1)
 	throw new LBBSWorkerFailure((string) $code . ': ' . (string) $message, (int) $exit_code);
 }
 
+// phpBB's DB driver raises E_USER_ERROR on SQL failures unless return_on_error
+// is enabled, which kills the worker before lbbs_fail() can emit an end record.
+function lbbs_sql_query_soft($sql)
+{
+	global $db;
+
+	$db->sql_return_on_error(true);
+	$result = $db->sql_query($sql);
+	$db->sql_return_on_error(false);
+
+	return $result;
+}
+
 function lbbs_normalize_ip($ip)
 {
 	$ip = trim((string) $ip);
@@ -2150,8 +2163,8 @@ while (($raw = fgets(STDIN)) !== false)
 
 		case 'cursor':
 			$table = $lbbs_table_prefix . 'lbbs_change_log';
-			$result = $db->sql_query('SELECT COALESCE(MAX(change_id), 0) AS max_id FROM ' . $table);
-			if (!$result)
+			$result = lbbs_sql_query_soft('SELECT COALESCE(MAX(change_id), 0) AS max_id FROM ' . $table);
+			if ($result === false)
 			{
 				lbbs_fail('change_log_unavailable', 'lbbs_change_log table is not available; enable lbbs/connector extension');
 			}
@@ -2179,8 +2192,8 @@ while (($raw = fgets(STDIN)) !== false)
 
 			$sql = 'SELECT change_id, entity, action, object_id, parent_id, user_id, change_time '
 				. 'FROM ' . $table . ' WHERE change_id > ' . $after . ' ORDER BY change_id LIMIT ' . $limit;
-			$result = $db->sql_query($sql);
-			if (!$result)
+			$result = lbbs_sql_query_soft($sql);
+			if ($result === false)
 			{
 				lbbs_fail('change_log_unavailable', 'lbbs_change_log table is not available; enable lbbs/connector extension');
 			}
