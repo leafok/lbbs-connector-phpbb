@@ -3,11 +3,11 @@
 	"type": "phpbb-extension",
 	"description": "LBBS terminal connector for phpBB",
 	"homepage": "https://github.com/leafok/lbbs-connector-phpbb",
-	"version": "0.1.0",
+	"version": "1.0.0",
 	"license": "GPL-2.0-only",
 	"authors": [
 		{
-			"name": "LeafOK",
+			"name": "Ling YE",
 			"email": "leaflet@leafok.com",
 			"homepage": "https://github.com/leafok"
 		}

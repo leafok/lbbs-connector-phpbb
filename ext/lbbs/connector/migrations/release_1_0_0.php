@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 Ling YE <leaflet@leafok.com>
 /**
- * LBBS connector for phpBB - change log table.
+ * LBBS connector for phpBB - initial release: change log table, ACP menu
+ * rebuild module, generator settings and change log cleanup configuration.
  *
  * @license GNU General Public License, version 2 (GPL-2.0-only)
  */
@@ -43,6 +44,46 @@ class release_1_0_0 extends \phpbb\db\migration\migration
 	{
 		return array(
 			'drop_tables' => array($this->table_prefix . 'lbbs_change_log'),
+		);
+	}
+
+	public function update_data()
+	{
+		return array(
+			array('config.add', array('lbbs_menu_generator', '/usr/local/lbbs/utils/bin/gen_section_menu_phpbb.php')),
+			array('config.add', array('lbbs_menu_worker', '')),
+			array('config.add', array('lbbs_menu_php', 'php')),
+			array('config.add', array('lbbs_data_dir', '')),
+			array('config.add', array('lbbs_change_log_retention', 86400)),
+			array('config.add', array('lbbs_change_log_last_gc', 0)),
+			array('module.add', array(
+				'acp',
+				'ACP_BOARD_CONFIGURATION',
+				array(
+					'module_basename'	=> '\lbbs\connector\acp\main_module',
+					'modes'				=> array('main'),
+				),
+			)),
+		);
+	}
+
+	public function revert_data()
+	{
+		return array(
+			array('module.remove', array(
+				'acp',
+				'ACP_BOARD_CONFIGURATION',
+				array(
+					'module_basename'	=> '\lbbs\connector\acp\main_module',
+					'modes'				=> array('main'),
+				),
+			)),
+			array('config.remove', array('lbbs_menu_generator')),
+			array('config.remove', array('lbbs_menu_worker')),
+			array('config.remove', array('lbbs_menu_php')),
+			array('config.remove', array('lbbs_data_dir')),
+			array('config.remove', array('lbbs_change_log_retention')),
+			array('config.remove', array('lbbs_change_log_last_gc')),
 		);
 	}
 }
