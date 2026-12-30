@@ -1224,12 +1224,11 @@ function lbbs_online_list($req)
 		lbbs_fail('query_failed', 'unable to list online users');
 	}
 
-	$seen = array();
 	$user_count = 0;
 	while ($row = $db->sql_fetchrow($result))
 	{
 		$uid = (int) $row['session_user_id'];
-		if ($uid <= 0 || isset($seen[$uid]))
+		if ($uid <= 0)
 		{
 			continue;
 		}
@@ -1237,7 +1236,6 @@ function lbbs_online_list($req)
 		{
 			break;
 		}
-		$seen[$uid] = true;
 		$user_count++;
 		lbbs_emit(array(
 			'type'           => 'online_user',

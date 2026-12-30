@@ -970,9 +970,8 @@ innd_max_article 65536
         try:
             end_base, users_base = self.worker_online_list()
             base_guest = int(end_base['guest_count'])
-            base_uids = [int(u['uid']) for u in users_base]
-            c.eq(len(base_uids), len(set(base_uids)),
-                 'online_list dedupes baseline registered sessions')
+            c.check(all(int(u['uid']) > 0 for u in users_base),
+                    'online_list emits only registered users')
             c.eq(int(end_base['user_count']), len(users_base),
                  'online_list user_count matches emitted records')
 
@@ -1032,15 +1031,23 @@ innd_max_article 65536
             c.eq(int(end['guest_count']), base_guest + 2,
                  'guest_count adds distinct fresh guest IPs only')
             admin_rows = [u for u in users if int(u['uid']) == uid]
-            c.eq(len(admin_rows), 1, 'online_list dedupes multiple sessions per uid')
+            c.eq(len(admin_rows), 2, 'online_list emits every visible session per uid')
+            c.eq([u['session_id'] for u in admin_rows], [admin_new, admin_old],
+                 'online rows are ordered by session_time descending')
             admin = admin_rows[0]
-            c.eq(admin['session_id'], admin_new,
-                 'deduplication keeps the newest public session')
             c.eq(admin['current_action'], 'REPLY_ARTICLE',
                  'posting.php reply maps to REPLY_ARTICLE')
             c.eq(admin['ip'], '203.0.113.102', 'online row keeps session ip')
             c.eq(int(admin['login_tm']), now - 150, 'online row maps session_start to login_tm')
             c.eq(int(admin['last_tm']), now + 20, 'online row maps session_time to last_tm')
+            admin_old_row = admin_rows[1]
+            c.eq(admin_old_row['current_action'], 'VIEW_ARTICLE',
+                 'viewtopic.php maps to VIEW_ARTICLE')
+            c.eq(admin_old_row['ip'], '203.0.113.101', 'older session keeps its own ip')
+            c.eq(int(admin_old_row['login_tm']), now - 300,
+                 'older session maps its own session_start to login_tm')
+            c.eq(int(admin_old_row['last_tm']), now + 10,
+                 'older session maps its own session_time to last_tm')
             emitted_sids = {u['session_id'] for u in users}
             c.check(admin_hidden not in emitted_sids,
                     'session_viewonline=0 hides that session')
