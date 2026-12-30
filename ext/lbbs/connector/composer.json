@@ -3,7 +3,7 @@
 	"type": "phpbb-extension",
 	"description": "LBBS terminal connector for phpBB",
 	"homepage": "https://github.com/leafok/lbbs-connector-phpbb",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"license": "GPL-2.0-only",
 	"authors": [
 		{
