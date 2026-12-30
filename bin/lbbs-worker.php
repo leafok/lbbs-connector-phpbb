@@ -1060,6 +1060,16 @@ function lbbs_online_action($session_page)
 	$mode = (isset($params['mode']) && is_scalar($params['mode'])) ? strtolower((string) $params['mode']) : '';
 	$i = (isset($params['i']) && is_scalar($params['i'])) ? strtolower((string) $params['i']) : '';
 
+	// Actions without a native phpBB page (e.g. section names) are carried as-is.
+	if (isset($params['lbbs_action']) && is_scalar($params['lbbs_action']))
+	{
+		$direct_action = trim((string) $params['lbbs_action']);
+		if ($direct_action !== '')
+		{
+			return $direct_action;
+		}
+	}
+
 	if ($path === 'index.php')
 	{
 		return 'MENU';
@@ -1146,7 +1156,7 @@ function lbbs_online_page($action, $forum_id)
 		{
 			return array('viewtopic.php?f=' . $forum_id, $forum_id);
 		}
-		return array('index.php', 0);
+		return array('viewforum.php', 0);
 	}
 	if ($upper === 'REPLY_ARTICLE' || $upper === 'POST_ARTICLE' || $upper === 'EDIT_ARTICLE')
 	{
@@ -1184,6 +1194,10 @@ function lbbs_online_page($action, $forum_id)
 	if ($upper === 'VIEW_FILE')
 	{
 		return array('download/file.php', 0);
+	}
+	if ($action !== '')
+	{
+		return array('index.php?lbbs_action=' . rawurlencode($action), 0);
 	}
 
 	return array('index.php', 0);
