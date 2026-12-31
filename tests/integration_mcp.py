@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-# Copyright (C) 2026 Ling YE <leaflet@leafok.com>
+# Copyright (C) 2026-2027 Ling YE <leaflet@leafok.com>
 """Repeatable real-phpBB MCP regression test for the LBBS connector.
 
 It drives the real phpBB web Moderator Control Panel through HTTP forms as an

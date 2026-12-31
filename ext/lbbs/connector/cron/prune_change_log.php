@@ -1,6 +1,6 @@
 <?php
 // SPDX-License-Identifier: GPL-2.0-only
-// Copyright (C) 2026 Ling YE <leaflet@leafok.com>
+// Copyright (C) 2026-2027 Ling YE <leaflet@leafok.com>
 /**
  * LBBS connector for phpBB - change log cleanup cron task.
  *
