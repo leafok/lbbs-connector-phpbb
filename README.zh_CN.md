@@ -9,7 +9,7 @@
 ```bash
 make install
 make install-phpbb PHPBB_ROOT=/path/to/phpBB3
-sudo sh -c 'php /path/to/phpBB3/bin/phpbbcli.php extension:enable lbbs/connector && php /path/to/phpBB3/bin/phpbbcli.php cache:purge'
+sudo sh -c 'php /path/to/phpBB3/bin/phpbbcli.php extension:enable lbbs/connector || true; php /path/to/phpBB3/bin/phpbbcli.php cache:purge'
 ```
 
 `make install` 会把 worker 和扩展安装到 `/usr/local/lbbs-connector-phpbb`；可用 `PREFIX`、`CONNECTOR_DIR` 覆盖路径，打包暂存时可使用 `DESTDIR`。请将 `lbbs-connector-phpbb` 放在 LBBS 安装目录旁（例如 `/usr/local/lbbs` 和 `/usr/local/lbbs-connector-phpbb`），这样菜单生成器可以找到 `../lbbs-connector-phpbb/bin/lbbs-worker.php`。
