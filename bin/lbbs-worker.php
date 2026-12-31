@@ -70,6 +70,82 @@ function lbbs_sql_query_soft($sql)
 	return $result;
 }
 
+// Notification e-mails are rendered through Twig; the worker may run as a
+// different user from phpBB and must not write the web server's Twig cache.
+function lbbs_disable_template_cache($container)
+{
+	$name = 'core.template.cache_path';
+	try
+	{
+		$cache_path = $container->getParameter($name);
+	}
+	catch (\Throwable $e)
+	{
+		return;
+	}
+	if ($cache_path === false || $cache_path === null)
+	{
+		return;
+	}
+
+	try
+	{
+		$container->setParameter($name, false);
+		return;
+	}
+	catch (\LogicException $e)
+	{
+		// Compiled containers freeze their parameter bag; patch the private array
+		// that getParameter() reads.
+	}
+
+	for ($class = new \ReflectionClass($container); $class !== false; $class = $class->getParentClass())
+	{
+		if (!$class->hasProperty('parameters'))
+		{
+			continue;
+		}
+		$property = $class->getProperty('parameters');
+		$property->setAccessible(true);
+		$parameters = $property->getValue($container);
+		if (is_array($parameters))
+		{
+			$parameters[$name] = false;
+			$property->setValue($container, $parameters);
+			return;
+		}
+	}
+
+	for ($class = new \ReflectionClass($container); $class !== false; $class = $class->getParentClass())
+	{
+		if (!$class->hasProperty('parameterBag'))
+		{
+			continue;
+		}
+		$property = $class->getProperty('parameterBag');
+		$property->setAccessible(true);
+		$bag = $property->getValue($container);
+		if ($bag === null)
+		{
+			break;
+		}
+		$bag_class = new \ReflectionClass($bag);
+		if ($bag_class->hasProperty('parameters'))
+		{
+			$bag_property = $bag_class->getProperty('parameters');
+			$bag_property->setAccessible(true);
+			$parameters = $bag_property->getValue($bag);
+			if (is_array($parameters))
+			{
+				$parameters[$name] = false;
+				$bag_property->setValue($bag, $parameters);
+				return;
+			}
+		}
+		break;
+	}
+}
+
 function lbbs_normalize_ip($ip)
 {
 	$ip = trim((string) $ip);
@@ -150,6 +226,7 @@ function lbbs_bootstrap($root)
 
 	$builder = new \phpbb\di\container_builder($phpbb_root_path, $phpEx);
 	$phpbb_container = $builder->with_config($phpbb_config_php_file)->get_container();
+	lbbs_disable_template_cache($phpbb_container);
 	$phpbb_container->get('request')->enable_super_globals();
 	$lbbs_db_driver = $phpbb_container->get('dbal.conn.driver');
 	$lbbs_db_config = $cfg;
