@@ -183,6 +183,18 @@ function lbbs_plain_text($s)
 	return trim(preg_replace('/\s+/u', ' ', $s));
 }
 
+function lbbs_worker_cache_dir($phpbb_root_path)
+{
+	$uid = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+	$dir = rtrim(sys_get_temp_dir(), '/') . '/lbbs-phpbb-cache-' . $uid . '-' . substr(sha1($phpbb_root_path), 0, 8) . '/';
+	if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir))
+	{
+		return null;
+	}
+
+	return is_writable($dir) ? $dir : null;
+}
+
 function lbbs_bootstrap($root)
 {
 	global $phpbb_root_path, $phpEx, $phpbb_container, $cache, $user, $auth, $db, $config, $request,
@@ -225,6 +237,11 @@ function lbbs_bootstrap($root)
 	$phpbb_class_loader_ext->register();
 
 	$builder = new \phpbb\di\container_builder($phpbb_root_path, $phpEx);
+	$worker_cache_dir = lbbs_worker_cache_dir($phpbb_root_path);
+	if ($worker_cache_dir !== null)
+	{
+		$builder->with_cache_dir($worker_cache_dir);
+	}
 	$phpbb_container = $builder->with_config($phpbb_config_php_file)->get_container();
 	lbbs_disable_template_cache($phpbb_container);
 	$phpbb_container->get('request')->enable_super_globals();
