@@ -33,4 +33,4 @@ install-phpbb:
 	install -d -m 755 "$(PHPBB_ROOT)/ext/lbbs"
 	ln -sfn "$(CONNECTOR_DIR)/ext/lbbs/connector" "$(PHPBB_ROOT)/ext/lbbs/connector"
 	@echo "Enable the extension in phpBB with:"
-	@echo "  cd $(PHPBB_ROOT) && php bin/phpbbcli.php extension:enable lbbs/connector && php bin/phpbbcli.php cache:purge"
+	@echo "  sudo sh -c 'php \"$(PHPBB_ROOT)/bin/phpbbcli.php\" extension:enable lbbs/connector && php \"$(PHPBB_ROOT)/bin/phpbbcli.php\" cache:purge'"

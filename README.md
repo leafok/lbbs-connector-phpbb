@@ -9,9 +9,7 @@ Chinese version: [README.zh_CN.md](README.zh_CN.md)
 ```bash
 make install
 make install-phpbb PHPBB_ROOT=/path/to/phpBB3
-cd /path/to/phpBB3
-php bin/phpbbcli.php extension:enable lbbs/connector
-php bin/phpbbcli.php cache:purge
+sudo sh -c 'php /path/to/phpBB3/bin/phpbbcli.php extension:enable lbbs/connector && php /path/to/phpBB3/bin/phpbbcli.php cache:purge'
 ```
 
 `make install` installs the worker and extension to `/usr/local/lbbs-connector-phpbb`. Override `PREFIX` or `CONNECTOR_DIR` if needed; `DESTDIR` is supported for staged installs. Keep `lbbs-connector-phpbb` beside the LBBS directory (for example `/usr/local/lbbs` and `/usr/local/lbbs-connector-phpbb`) so the menu generator can find `../lbbs-connector-phpbb/bin/lbbs-worker.php`.
